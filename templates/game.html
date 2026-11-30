@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Domino</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <div id="app">
+    <header>
+      <h1>Domino</h1>
+      <div id="status" role="status"></div>
+      <div id="account-bar" hidden>
+        <span>Connecté : <strong id="account-name"></strong></span>
+        <button id="logout-btn" class="secondary">Déconnexion</button>
+      </div>
+    </header>
+
+    <section id="auth-panel" class="panel">
+      <h2 id="auth-title">Connexion</h2>
+      <form id="auth-form">
+        <label for="username-input">Identifiant</label>
+        <input id="username-input" name="username" minlength="3" maxlength="24"
+               pattern="[A-Za-z0-9_]+" autocomplete="username" required>
+        <label for="password-input">Mot de passe</label>
+        <input id="password-input" name="password" type="password" minlength="8"
+               maxlength="128" autocomplete="current-password" required>
+        <button id="auth-submit" type="submit">Se connecter</button>
+      </form>
+      <p id="auth-switch">
+        <span id="auth-switch-label">Pas encore de compte ?</span>
+        <button id="auth-switch-btn" type="button" class="text-button">Créer un compte</button>
+      </p>
+    </section>
+
+    <section id="lobby" class="panel" hidden>
+      <div id="lobby-menu">
+        <h2>Menu principal</h2>
+        <p>Bienvenue, <strong id="welcome-name"></strong>.</p>
+        <div class="menu-actions">
+          <button id="create-btn">Créer une partie</button>
+          <button id="show-join-btn" class="secondary">Rejoindre une partie</button>
+        </div>
+      </div>
+      <form id="join-form" hidden>
+        <h2>Rejoindre une partie</h2>
+        <label for="code-input">Code de la partie</label>
+        <input id="code-input" maxlength="6" autocomplete="off"
+               placeholder="Ex. A1B2C3" required>
+        <div class="menu-actions">
+          <button type="submit">Rejoindre</button>
+          <button id="back-btn" type="button" class="secondary">Retour</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="room-info" class="panel" hidden>
+      <h2>Partie <strong id="room-code"></strong></h2>
+      <div id="waiting-players"></div>
+      <p id="waiting-message"></p>
+      <button id="leave-room-btn" class="secondary">Annuler et revenir au menu</button>
+    </section>
+
+    <main id="game-panel" hidden>
+      <p id="match-score"></p>
+      <section id="scoreboard" aria-label="Scores des joueurs"></section>
+      <p id="round-message" role="status"></p>
+      <section id="opponents"></section>
+      <section id="board"></section>
+      <section id="hand"></section>
+      <div id="actions">
+        <button id="pass-btn">Passer</button>
+      </div>
+    </main>
+  </div>
+  <script src="{{ url_for('static', filename='js/game.js') }}"></script>
+</body>
+</html>
