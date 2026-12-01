@@ -10,6 +10,7 @@ class RoundScore:
     points: int
     blocked: bool
     tied: bool = False
+    direct_win: bool = False
 
 
 def create_deck() -> List[Tile]:
@@ -17,20 +18,39 @@ def create_deck() -> List[Tile]:
 
 
 class DominoGame:
-    def __init__(self, players: List[Player]):
+    def __init__(
+        self,
+        players: List[Player],
+        starting_player_idx: int = 0,
+        choose_smallest_double: bool = False,
+    ):
         self.players = players
         self.deck: List[Tile] = create_deck()
         self.board: List[Tile] = []  # ligne de dominos posés
-        self.current_idx = 0
+        self.current_idx = starting_player_idx % len(players)
         self.passed: set[str] = set()  # joueurs ayant passé ce tour
         self.finished = False
         self.winner: Optional[Player] = None
+        self.winning_tile: Optional[Tile] = None
+        self.opening_tile: Optional[Tile] = None
         self._deal()
+        if choose_smallest_double:
+            self.choose_opening_player_by_smallest_double()
 
     def _deal(self):
         random.shuffle(self.deck)
         for p in self.players:
             p.hand = [self.deck.pop() for _ in range(7)]
+
+    def choose_opening_player_by_smallest_double(self) -> None:
+        doubles = [
+            (tile.a, player_index, tile)
+            for player_index, player in enumerate(self.players)
+            for tile in player.hand
+            if tile.a == tile.b
+        ]
+        if doubles:
+            _, self.current_idx, self.opening_tile = min(doubles, key=lambda item: item[0])
 
     @property
     def current_player(self) -> Player:
@@ -64,6 +84,8 @@ class DominoGame:
             return {"error": "Tu n'as pas ce domino"}
 
         if not self.board:
+            if self.opening_tile is not None and tile != self.opening_tile:
+                return {"error": "Tu dois commencer avec le plus petit double"}
             self.board.append(tile)
         else:
             if side == "left":
@@ -86,6 +108,7 @@ class DominoGame:
         if not player.hand:
             self.finished = True
             self.winner = player
+            self.winning_tile = tile
         self._next_turn()
         return {"ok": True}
 
@@ -128,7 +151,13 @@ class DominoGame:
             if player.id != winner.id
             for tile in player.hand
         )
-        return RoundScore(winner=winner, points=points, blocked=blocked)
+        direct_win = self.winner is not None and self.winning_tile == Tile(6, 6)
+        return RoundScore(
+            winner=winner,
+            points=points,
+            blocked=blocked,
+            direct_win=direct_win,
+        )
 
     def _next_turn(self):
         self.current_idx = (self.current_idx + 1) % len(self.players)

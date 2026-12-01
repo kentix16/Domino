@@ -41,8 +41,22 @@
         <div class="menu-actions">
           <button id="create-btn">Créer une partie</button>
           <button id="show-join-btn" class="secondary">Rejoindre une partie</button>
+          <button id="history-btn" class="secondary">Historique</button>
         </div>
       </div>
+      <form id="create-form" hidden>
+        <h2>Créer une partie</h2>
+        <label for="score-target-input">Points pour gagner</label>
+        <input id="score-target-input" type="number" min="1" value="120" required>
+        <label for="zero-opponents-target-input">
+          Points pour gagner si les deux adversaires ont 0 point
+        </label>
+        <input id="zero-opponents-target-input" type="number" min="1" value="120" required>
+        <div class="menu-actions">
+          <button type="submit">Créer et attendre les joueurs</button>
+          <button id="create-back-btn" type="button" class="secondary">Retour</button>
+        </div>
+      </form>
       <form id="join-form" hidden>
         <h2>Rejoindre une partie</h2>
         <label for="code-input">Code de la partie</label>
@@ -53,11 +67,19 @@
           <button id="back-btn" type="button" class="secondary">Retour</button>
         </div>
       </form>
+      <section id="history-panel" hidden>
+        <h2>Historique des parties</h2>
+        <ul id="history-list"></ul>
+        <div class="menu-actions">
+          <button id="history-back-btn" type="button" class="secondary">Retour</button>
+        </div>
+      </section>
     </section>
 
     <section id="room-info" class="panel" hidden>
       <h2>Partie <strong id="room-code"></strong></h2>
       <div id="waiting-players"></div>
+      <p id="room-rules"></p>
       <p id="waiting-message"></p>
       <button id="leave-room-btn" class="secondary">Annuler et revenir au menu</button>
     </section>
@@ -66,13 +88,27 @@
       <p id="match-score"></p>
       <section id="scoreboard" aria-label="Scores des joueurs"></section>
       <p id="round-message" role="status"></p>
+      <section id="replay-controls" hidden aria-live="polite">
+        <p id="replay-message"></p>
+        <button id="replay-offer-btn" type="button">Proposer de rejouer</button>
+        <button id="replay-accept-btn" type="button">Accepter</button>
+        <button id="replay-decline-btn" type="button" class="secondary">Refuser</button>
+      </section>
       <section id="opponents"></section>
-      <section id="board"></section>
+      <div id="board-wrap">
+        <section id="board"></section>
+        <div id="placement-options" hidden>
+          <button id="place-left-btn" type="button">Poser à gauche</button>
+          <button id="place-right-btn" type="button">Poser à droite</button>
+        </div>
+      </div>
       <section id="hand"></section>
       <div id="actions">
         <button id="pass-btn">Passer</button>
       </div>
     </main>
+    <div id="round-celebration" class="round-celebration" hidden aria-live="assertive"></div>
+    <div id="turn-notification" class="turn-notification" hidden role="status" aria-live="assertive"></div>
   </div>
   <script src="{{ url_for('static', filename='js/game.js') }}"></script>
 </body>

@@ -41,9 +41,12 @@ h1 { margin: 0; letter-spacing: 2px; }
   margin: 0 0 20px;
   text-align: center;
 }
-#auth-form, #join-form { display: grid; gap: 10px; }
-#auth-form label, #join-form label { margin-top: 8px; font-weight: 700; }
-#auth-form input, #join-form input {
+#auth-form, #create-form, #join-form { display: grid; gap: 10px; }
+#auth-form label, #create-form label, #join-form label {
+  margin-top: 8px;
+  font-weight: 700;
+}
+#auth-form input, #create-form input, #join-form input {
   width: 100%;
   padding: 12px;
   border: 1px solid rgba(255,255,255,.25);
@@ -51,6 +54,22 @@ h1 { margin: 0; letter-spacing: 2px; }
   font-size: 16px;
 }
 #auth-form button { margin-top: 10px; }
+#history-panel h2 { margin: 0 0 20px; text-align: center; }
+#history-list {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+#history-list li {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(0,0,0,.25);
+}
+#history-list li span { opacity: .9; }
 #auth-switch { margin: 20px 0 0; text-align: center; }
 .text-button {
   padding: 0;
@@ -102,6 +121,70 @@ h1 { margin: 0; letter-spacing: 2px; }
   margin: 0 0 16px;
   text-align: center;
 }
+#replay-controls {
+  margin: 0 auto 20px;
+  text-align: center;
+}
+#replay-message { margin: 0 0 12px; }
+.round-celebration {
+  position: fixed;
+  z-index: 20;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(0,0,0,.42);
+  pointer-events: none;
+}
+.round-celebration-card {
+  max-width: 90vw;
+  padding: 24px 32px;
+  border: 2px solid var(--accent);
+  border-radius: 18px;
+  background: #0f6b3a;
+  box-shadow: 0 12px 40px rgba(0,0,0,.45);
+  font-size: clamp(1.25rem, 4vw, 2.5rem);
+  font-weight: 800;
+  text-align: center;
+  animation: round-celebration 2.8s ease both;
+}
+@keyframes round-celebration {
+  0% { opacity: 0; transform: scale(.65) translateY(24px); }
+  12%, 78% { opacity: 1; transform: scale(1) translateY(0); }
+  100% { opacity: 0; transform: scale(1.08) translateY(-12px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .round-celebration-card { animation: none; }
+}
+.turn-notification {
+  position: fixed;
+  z-index: 25;
+  top: 20px;
+  left: 50%;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.turn-notification-card {
+  padding: 14px 24px;
+  border: 2px solid var(--accent);
+  border-radius: 999px;
+  background: #0f6b3a;
+  box-shadow: 0 8px 24px rgba(0,0,0,.4);
+  font-size: 1.2rem;
+  font-weight: 800;
+  text-align: center;
+  animation: turn-notification 2.2s ease both;
+}
+@keyframes turn-notification {
+  0% { opacity: 0; transform: translateY(-18px) scale(.8); }
+  15%, 78% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-12px) scale(.96); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-notification-card { animation: none; }
+}
 
 #opponents { display: flex; gap: 12px; margin-bottom: 20px; }
 .opp {
@@ -110,6 +193,9 @@ h1 { margin: 0; letter-spacing: 2px; }
 }
 .opp.current { outline: 2px solid var(--accent); }
 
+#board-wrap {
+  position: relative;
+}
 #board {
   margin-bottom: 20px;
   position: relative;
@@ -121,9 +207,42 @@ h1 { margin: 0; letter-spacing: 2px; }
   overflow-y: hidden;
   padding: 0;
 }
+#placement-options {
+  position: absolute;
+  inset: 12px 12px auto;
+  display: flex;
+  justify-content: space-between;
+  pointer-events: none;
+}
+#placement-options button {
+  pointer-events: auto;
+  box-shadow: var(--shadow);
+}
+.tile-wrap.selected .tile {
+  outline: 3px solid var(--accent);
+  transform: translateY(-6px);
+}
 .tile.placed {
   position: absolute;
   min-width: 0;
+}
+.tile.placed.tile-entering {
+  animation: domino-arrive 500ms cubic-bezier(.2, .8, .2, 1) both;
+}
+@keyframes domino-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(-18px) scale(.72) rotate(-8deg);
+    filter: brightness(1.35);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1) rotate(0);
+    filter: brightness(1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tile.placed.tile-entering { animation: none; }
 }
 #hand {
   display: flex; flex-wrap: wrap; gap: 10px;

@@ -33,3 +33,17 @@ def init_db() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS match_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                match_id TEXT NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(id),
+                result TEXT NOT NULL CHECK (result IN ('won', 'lost')),
+                winner_name TEXT NOT NULL,
+                opponents_json TEXT NOT NULL,
+                played_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (match_id, user_id)
+            )
+            """
+        )

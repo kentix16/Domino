@@ -3,11 +3,22 @@ let state = null;
 let username = null;
 let authMode = "login";
 let lobbyMode = "home";
+let pendingTile = null;
+let lastMoveSequence = 0;
+let remoteMoveQueue = [];
+let animatingRemoteMove = false;
+let refreshInProgress = false;
+let lastAnimatedRound = 0;
+let celebrationTimeout = null;
+let turnNotificationTimeout = null;
+let lastNotifiedTurnKey = null;
+let historyEntries = [];
 
 /* ---------- Constantes de layout ---------- */
 const TILE_LONG  = 112;
 const TILE_SHORT = 56;
 const PADDING    = 20;
+const DOUBLE_SIDE_COMPRESSION = 16;
 const GRID_COLUMNS = 8;
 const GRID_ROWS = 4;
 
@@ -53,6 +64,7 @@ async function submitAuth(event) {
     username = result.username;
     $("#password-input").value = "";
     lobbyMode = "home";
+    lastNotifiedTurnKey = null;
     $("#status").textContent = "";
     await restoreRoom();
   } catch (error) {
@@ -69,12 +81,32 @@ async function restoreRoom() {
   } else {
     throw new Error("Impossible de restaurer la partie");
   }
+  lastMoveSequence = state ? state.move_sequence : 0;
+  lastAnimatedRound = state && state.last_round
+    ? state.last_round.number
+    : 0;
+  notifyTurnIfNeeded(state);
   render();
 }
 
-async function createGame() {
+function showCreateForm() {
+  lobbyMode = "create";
+  $("#status").textContent = "";
+  render();
+}
+
+async function createGame(event) {
+  event.preventDefault();
   try {
-    state = await postJson("/api/new", {});
+    lastNotifiedTurnKey = null;
+    state = await postJson("/api/new", {
+      score_target: Number($("#score-target-input").value),
+      zero_opponents_target: Number($("#zero-opponents-target-input").value),
+    });
+    lastMoveSequence = state.move_sequence || 0;
+    lastAnimatedRound = 0;
+    remoteMoveQueue = [];
+    animatingRemoteMove = false;
     render();
   } catch (error) {
     showError(error);
@@ -84,9 +116,15 @@ async function createGame() {
 async function joinGame(event) {
   event.preventDefault();
   try {
+    lastNotifiedTurnKey = null;
     state = await postJson("/api/join", {
       room_code: $("#code-input").value,
     });
+    lastMoveSequence = state.move_sequence || 0;
+    lastAnimatedRound = state.last_round ? state.last_round.number : 0;
+    remoteMoveQueue = [];
+    animatingRemoteMove = false;
+    notifyTurnIfNeeded(state);
     render();
   } catch (error) {
     showError(error);
@@ -94,21 +132,134 @@ async function joinGame(event) {
 }
 
 async function refreshState() {
-  if (!state) return;
+  if (!state || refreshInProgress) return;
+  refreshInProgress = true;
   try {
-    const response = await fetch("/api/state");
+    const response = await fetch(`/api/state?after_move=${lastMoveSequence}`);
     if (response.status === 204) {
       state = null;
+      lastNotifiedTurnKey = null;
       render();
       return;
     }
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Erreur de connexion");
-    state = data;
-    render();
+    receiveState(data);
   } catch (error) {
     showError(error);
+  } finally {
+    refreshInProgress = false;
   }
+}
+
+function receiveState(data) {
+  const unseenMoves = (data.moves || []).filter(
+    move => move.sequence > lastMoveSequence
+  );
+  lastMoveSequence = Math.max(lastMoveSequence, data.move_sequence || 0);
+
+  if (state && state.finished && !data.finished) {
+    lastAnimatedRound = 0;
+  }
+  if (!state || data.move_sequence >= state.move_sequence) {
+    state = data;
+    notifyTurnIfNeeded(state);
+  }
+  if (state.last_round && state.last_round.number > lastAnimatedRound) {
+    showRoundCelebration(state.last_round, state.finished);
+    lastAnimatedRound = state.last_round.number;
+  }
+  render();
+  remoteMoveQueue.push(...unseenMoves.filter(move => !move.is_me));
+  playNextRemoteMove();
+}
+
+function notifyTurnIfNeeded(nextState) {
+  if (
+    !nextState ||
+    !nextState.started ||
+    !nextState.my_turn ||
+    nextState.finished
+  ) {
+    return;
+  }
+
+  const turnKey =
+    `${nextState.room_code}:${nextState.round_number}:${nextState.move_sequence}`;
+  if (turnKey === lastNotifiedTurnKey) return;
+  lastNotifiedTurnKey = turnKey;
+  showTurnNotification();
+}
+
+function showTurnNotification() {
+  const notification = $("#turn-notification");
+  const card = document.createElement("div");
+  card.className = "turn-notification-card";
+  card.textContent = "🎲 À toi de jouer !";
+  notification.replaceChildren(card);
+  notification.hidden = false;
+  if (turnNotificationTimeout !== null) {
+    window.clearTimeout(turnNotificationTimeout);
+  }
+  turnNotificationTimeout = window.setTimeout(() => {
+    notification.hidden = true;
+    notification.replaceChildren();
+    turnNotificationTimeout = null;
+  }, 2300);
+}
+
+function showRoundCelebration(round, matchFinished) {
+  const celebration = $("#round-celebration");
+  let message;
+  if (round.direct_win) {
+    message = `Victoire directe ! ${round.winner} gagne avec le double-six final.`;
+  } else if (round.tied) {
+    message = `Fin de la manche ${round.number} : égalité.`;
+  } else if (matchFinished) {
+    message = `Partie gagnée ! ${round.winner} remporte la partie.`;
+  } else {
+    message = `${round.winner} gagne la manche ${round.number} et marque ${round.points} points !`;
+  }
+
+  const card = document.createElement("div");
+  card.className = "round-celebration-card";
+  card.textContent = message;
+  celebration.replaceChildren(card);
+  celebration.hidden = false;
+  if (celebrationTimeout !== null) {
+    window.clearTimeout(celebrationTimeout);
+  }
+  celebrationTimeout = window.setTimeout(() => {
+    celebration.hidden = true;
+    celebration.replaceChildren();
+    celebrationTimeout = null;
+  }, 2900);
+}
+
+async function respondToReplay(action) {
+  try {
+    const data = await postJson("/api/replay", { action });
+    receiveState(data);
+  } catch (error) {
+    showError(error);
+    await refreshState();
+  }
+}
+
+function playNextRemoteMove() {
+  if (animatingRemoteMove) return;
+  const move = remoteMoveQueue.shift();
+  if (!move) {
+    if (state && state.started) placeTiles(state.board);
+    return;
+  }
+
+  animatingRemoteMove = true;
+  placeTiles(move.board, move.index);
+  window.setTimeout(() => {
+    animatingRemoteMove = false;
+    playNextRemoteMove();
+  }, 550);
 }
 
 async function leaveRoom() {
@@ -116,6 +267,7 @@ async function leaveRoom() {
     await postJson("/api/leave", {});
     state = null;
     lobbyMode = "home";
+    lastNotifiedTurnKey = null;
     $("#status").textContent = "";
     render();
   } catch (error) {
@@ -128,6 +280,7 @@ async function logout() {
     await postJson("/api/logout", {});
     state = null;
     username = null;
+    lastNotifiedTurnKey = null;
     render();
   } catch (error) {
     showError(error);
@@ -141,6 +294,43 @@ function showJoinForm() {
   $("#code-input").focus();
 }
 
+async function showHistory() {
+  try {
+    const response = await fetch("/api/history");
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Impossible de charger l’historique");
+    historyEntries = data.matches;
+    lobbyMode = "history";
+    $("#status").textContent = "";
+    render();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+function renderHistory() {
+  const list = $("#history-list");
+  list.replaceChildren();
+  if (!historyEntries.length) {
+    const empty = document.createElement("li");
+    empty.textContent = "Aucune partie terminée pour le moment.";
+    list.appendChild(empty);
+    return;
+  }
+
+  historyEntries.forEach(match => {
+    const item = document.createElement("li");
+    const result = document.createElement("strong");
+    result.textContent = match.result === "won" ? "Gagné" : "Perdu";
+    const details = document.createElement("span");
+    details.textContent =
+      `Le ${match.played_at} — Adversaires : ${match.opponents.join(", ")}` +
+      ` — Vainqueur : ${match.winner_name}`;
+    item.append(result, details);
+    list.appendChild(item);
+  });
+}
+
 function showLobbyMenu() {
   lobbyMode = "home";
   $("#status").textContent = "";
@@ -149,8 +339,11 @@ function showLobbyMenu() {
 
 async function play(a, b, side) {
   try {
-    state = await postJson("/api/play", { a, b, side });
-    render();
+    const data = await postJson("/api/play", {
+      a, b, side, after_move: lastMoveSequence,
+    });
+    pendingTile = null;
+    receiveState(data);
   } catch (error) {
     showError(error);
     await refreshState();
@@ -159,8 +352,8 @@ async function play(a, b, side) {
 
 async function pass() {
   try {
-    state = await postJson("/api/pass", {});
-    render();
+    const data = await postJson("/api/pass", { after_move: lastMoveSequence });
+    receiveState(data);
   } catch (error) {
     showError(error);
     await refreshState();
@@ -193,12 +386,13 @@ function renderHalf(value) {
 
 /* ---------- Plateau serpentin ---------- */
 
-function placeTiles(boardData) {
+function placeTiles(boardData, animatedIndex = null) {
   const container = $("#board");
   container.innerHTML = "";
-  computeLayout(boardData, container.clientWidth).forEach(t => {
+  computeLayout(boardData, container.clientWidth).forEach((t, index) => {
     const el = document.createElement("div");
     el.className = "tile placed";
+    if (index === animatedIndex) el.classList.add("tile-entering");
     if (t.a === t.b) el.classList.add("double");
     if (t.horizontal) el.classList.add("horizontal");
 
@@ -220,7 +414,16 @@ function placeTiles(boardData) {
 function handleTileClick(a, b) {
   if (!state || !state.my_turn || state.finished) return;
 
-  if (state.left_end === null) return play(a, b, "right");
+  if (state.left_end === null) {
+    if (
+      state.opening_tile &&
+      (state.opening_tile.a !== a || state.opening_tile.b !== b)
+    ) {
+      $("#status").textContent = "Tu dois commencer avec le plus petit double";
+      return;
+    }
+    return play(a, b, "right");
+  }
 
   const canL = a === state.left_end || b === state.left_end;
   const canR = a === state.right_end || b === state.right_end;
@@ -228,12 +431,18 @@ function handleTileClick(a, b) {
   if (canL && !canR) return play(a, b, "left");
   if (canR && !canL) return play(a, b, "right");
   if (canL && canR) {
-    const side = confirm("Poser à GAUCHE ? (OK = gauche, Annuler = droite)")
-      ? "left"
-      : "right";
-    return play(a, b, side);
+    pendingTile = { a, b };
+    $("#status").textContent = "Choisis l’extrémité du plateau où poser le domino";
+    render();
+    return;
   }
+  pendingTile = null;
   alert("Domino non jouable");
+}
+
+function placePendingTile(side) {
+  if (!pendingTile) return;
+  play(pendingTile.a, pendingTile.b, side);
 }
 
 /* ---------- Rendu global ---------- */
@@ -246,7 +455,9 @@ function render() {
   $("#welcome-name").textContent = username || "";
   $("#lobby").hidden = !authenticated || Boolean(state);
   $("#lobby-menu").hidden = lobbyMode !== "home";
+  $("#create-form").hidden = lobbyMode !== "create";
   $("#join-form").hidden = lobbyMode !== "join";
+  $("#history-panel").hidden = lobbyMode !== "history";
   $("#room-info").hidden = !authenticated || !state;
   $("#game-panel").hidden = !authenticated || !state || !state.started;
 
@@ -255,6 +466,7 @@ function render() {
     return;
   }
   if (!state) {
+    if (lobbyMode === "history") renderHistory();
     if (!$("#status").textContent) {
       $("#status").textContent = "Choisis une action dans le menu";
     }
@@ -276,16 +488,21 @@ function render() {
   $("#waiting-message").textContent = state.started
     ? "La partie a commencé."
     : `En attente des joueurs (${state.players.length}/${state.required_players})…`;
+  $("#room-rules").textContent =
+    `Objectifs : ${state.score_target} points, ou ${state.zero_opponents_target} ` +
+    "si les deux adversaires ont encore 0 point.";
 
   if (!state.started) {
     $("#status").textContent = "En attente des joueurs";
     return;
   }
+  if (!state.my_turn) pendingTile = null;
 
   const winner = state.players.find(player => player.name === state.winner);
   $("#match-score").textContent = state.finished
     ? `Partie terminée — objectif : ${state.score_target} points`
-    : `Manche ${state.round_number} — premier à ${state.score_target} points`;
+    : `Manche ${state.round_number} — ${state.score_target} points ` +
+      `(ou ${state.zero_opponents_target} si les deux adversaires ont 0 point)`;
   $("#scoreboard").replaceChildren();
   state.players.forEach(player => {
     const item = document.createElement("div");
@@ -293,14 +510,17 @@ function render() {
     const name = document.createElement("span");
     name.textContent = player.is_me ? `Toi — ${player.name}` : player.name;
     const score = document.createElement("strong");
-    score.textContent = `${player.score} / ${state.score_target}`;
+    score.textContent = `${player.score} / ${player.target}`;
     item.append(name, score);
     $("#scoreboard").appendChild(item);
   });
 
   if (state.last_round) {
     const lastRound = state.last_round;
-    if (lastRound.tied) {
+    if (lastRound.direct_win) {
+      $("#round-message").textContent =
+        `${lastRound.winner} gagne la manche avec le double-six final et remporte la partie directement.`;
+    } else if (lastRound.tied) {
       $("#round-message").textContent =
         `Manche ${lastRound.number} bloquée à égalité : aucun point marqué.`;
     } else {
@@ -314,11 +534,47 @@ function render() {
     $("#round-message").textContent = "";
   }
 
+  const replayControls = $("#replay-controls");
+  replayControls.hidden = !state.finished;
+  if (state.finished) {
+    const replay = state.replay;
+    const offerButton = $("#replay-offer-btn");
+    const acceptButton = $("#replay-accept-btn");
+    const declineButton = $("#replay-decline-btn");
+    if (state.is_creator) {
+      offerButton.hidden = replay.offered;
+      acceptButton.hidden = true;
+      declineButton.hidden = true;
+      $("#replay-message").textContent = replay.offered
+        ? `En attente des réponses (${replay.accepted_count}/${replay.required_count}).`
+        : "Tu peux proposer une nouvelle partie aux autres joueurs.";
+    } else {
+      offerButton.hidden = true;
+      acceptButton.hidden = !replay.offered || replay.accepted_by_me;
+      declineButton.hidden = !replay.offered || replay.accepted_by_me;
+      $("#replay-message").textContent = !replay.offered
+        ? "En attente d’une proposition du créateur."
+        : replay.accepted_by_me
+        ? `Tu as accepté. En attente des autres joueurs (${replay.accepted_count}/${replay.required_count}).`
+        : "Le créateur propose une nouvelle partie.";
+    }
+  }
+
+  const startingPlayer = state.players.find(player => player.is_current);
   $("#status").textContent = state.finished
     ? `🏆 ${state.winner} gagne avec ${winner ? winner.score : 0} points`
     : state.my_turn
-    ? "À toi de jouer"
+    ? state.opening_tile
+      ? `À toi de jouer — pose le plus petit double [${state.opening_tile.a}|${state.opening_tile.b}]`
+      : "À toi de jouer"
     : "En attente du joueur suivant…";
+  if (!state.finished && state.opening_tile && !state.my_turn) {
+    $("#status").textContent =
+      `${startingPlayer.name} commence avec le plus petit double`;
+  }
+  if (pendingTile && state.my_turn) {
+    $("#status").textContent = "Choisis le côté du plateau où poser le domino";
+  }
 
   $("#opponents").replaceChildren();
   state.players.filter(player => !player.is_me).forEach(player => {
@@ -328,14 +584,14 @@ function render() {
     $("#opponents").appendChild(item);
   });
 
-  placeTiles(state.board);
+  if (!animatingRemoteMove) placeTiles(state.board);
 
   // main
   $("#hand").innerHTML = state.hand
     .map(
       t => `
-      <div class="tile-wrap" data-a="${t.a}" data-b="${t.b}">
-        ${renderTile(t, "clickable")}
+      <div class="tile-wrap ${pendingTile && pendingTile.a === t.a && pendingTile.b === t.b ? "selected" : ""}" data-a="${t.a}" data-b="${t.b}">
+        ${renderTile(t, state.my_turn && (!state.opening_tile || state.opening_tile.a === t.a && state.opening_tile.b === t.b) ? "clickable" : "not-playable")}
       </div>`
     )
     .join("");
@@ -346,6 +602,7 @@ function render() {
   });
 
   $("#pass-btn").disabled = !state.my_turn || state.finished;
+  $("#placement-options").hidden = !pendingTile || !state.my_turn || state.finished;
 }
 
 /* ---------- Rendu d'une tuile (main) ---------- */
@@ -408,16 +665,27 @@ function computeLayout(board, containerWidth) {
     }
   }
 
+  let extraX = 0;
   board.slice(0, path.length).forEach((tile, index) => {
     const { row, column } = path[index];
     const previous = path[index - 1];
+    const previousTile = board[index - 1];
     const from = previous ?? { row, column: column - 1 };
     const horizontal = from.row === row;
     const reversed = horizontal
       ? column < from.column
       : row < from.row;
     const isDouble = tile.a === tile.b;
-    const slotX = startX + column * TILE_LONG;
+    const previousIsDoubleOnHorizontalRun =
+      previous && previousTile.a === previousTile.b && !result[index - 1].horizontal;
+    if (
+      previous &&
+      horizontal &&
+      (isDouble || previousIsDoubleOnHorizontalRun)
+    ) {
+      extraX -= Math.sign(column - previous.column) * DOUBLE_SIDE_COMPRESSION;
+    }
+    const slotX = startX + column * TILE_LONG + extraX;
     const slotY = PADDING + row * TILE_LONG;
 
     result.push({
@@ -433,6 +701,15 @@ function computeLayout(board, containerWidth) {
     });
   });
 
+  if (result.length) {
+    const minX = Math.min(...result.map(tile => tile.x));
+    if (minX < PADDING) {
+      result.forEach(tile => {
+        tile.x += PADDING - minX;
+      });
+    }
+  }
+
   return result;
 }
 
@@ -445,13 +722,22 @@ window.addEventListener("resize", () => {
 $("#auth-form").addEventListener("submit", submitAuth);
 $("#auth-switch-btn").onclick = () =>
   setAuthMode(authMode === "login" ? "register" : "login");
-$("#create-btn").onclick = createGame;
+$("#create-btn").onclick = showCreateForm;
+$("#create-form").addEventListener("submit", createGame);
+$("#create-back-btn").onclick = showLobbyMenu;
 $("#show-join-btn").onclick = showJoinForm;
+$("#history-btn").onclick = showHistory;
+$("#history-back-btn").onclick = showLobbyMenu;
 $("#join-form").addEventListener("submit", joinGame);
 $("#back-btn").onclick = showLobbyMenu;
 $("#leave-room-btn").onclick = leaveRoom;
 $("#logout-btn").onclick = logout;
 $("#pass-btn").onclick = pass;
+$("#replay-offer-btn").onclick = () => respondToReplay("offer");
+$("#replay-accept-btn").onclick = () => respondToReplay("accept");
+$("#replay-decline-btn").onclick = () => respondToReplay("decline");
+$("#place-left-btn").onclick = () => placePendingTile("left");
+$("#place-right-btn").onclick = () => placePendingTile("right");
 
 async function restoreSession() {
   const response = await fetch("/api/auth");

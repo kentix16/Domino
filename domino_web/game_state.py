@@ -9,7 +9,7 @@ from game.engine import DominoGame
 from game.models import Player
 
 PLAYER_COUNT = 3
-SCORE_TARGET = 20#
+SCORE_TARGET = 120
 ROOMS: dict[str, "Room"] = {}
 LOCK = threading.RLock()
 
@@ -18,11 +18,22 @@ LOCK = threading.RLock()
 class Room:
     code: str
     players: list[Player] = field(default_factory=list)
+    creator_id: Optional[str] = None
+    account_ids: dict[str, str] = field(default_factory=dict)
+    match_id: str = field(default_factory=lambda: secrets.token_hex(16))
+    history_saved: bool = False
     game: Optional[DominoGame] = None
     scores: dict[str, int] = field(default_factory=dict)
+    score_target: int = SCORE_TARGET
+    zero_opponents_target: int = SCORE_TARGET
     round_number: int = 1
+    starter_index: int = 0
     match_winner_id: Optional[str] = None
     last_round: Optional[dict] = None
+    move_sequence: int = 0
+    move_events: list[dict] = field(default_factory=list)
+    replay_offered: bool = False
+    replay_accepted: set[str] = field(default_factory=set)
 
 
 def session_room() -> tuple[Optional[Room], Optional[str]]:
@@ -37,6 +48,7 @@ def clear_room_session() -> None:
     room, player_id = session_room()
     if room is not None and room.game is None:
         room.players = [player for player in room.players if player.id != player_id]
+        room.account_ids.pop(player_id, None)
         if not room.players:
             ROOMS.pop(room.code, None)
     session.pop("room_code", None)
@@ -59,19 +71,27 @@ def new_room_code() -> str:
             return code
 
 
-def room_state(room: Room, player_id: str) -> dict:
+def room_state(
+    room: Room,
+    player_id: str,
+    after_move: Optional[int] = None,
+) -> dict:
     if room.game is None:
         return {
             "room_code": room.code,
             "started": False,
             "required_players": PLAYER_COUNT,
             "round_number": room.round_number,
-            "score_target": SCORE_TARGET,
+            "score_target": room.score_target,
+            "zero_opponents_target": room.zero_opponents_target,
+            "is_creator": room.creator_id == player_id,
+            "move_sequence": room.move_sequence,
             "players": [
                 {
                     "name": player.name,
                     "is_me": player.id == player_id,
                     "score": room.scores.get(player.id, 0),
+                    "target": _target_for_player(room, player),
                 }
                 for player in room.players
             ],
@@ -83,19 +103,46 @@ def room_state(room: Room, player_id: str) -> dict:
         (current for current in room.players if current.id == room.match_winner_id),
         None,
     )
+    moves = [
+        {
+            "sequence": event["sequence"],
+            "player_name": event["player_name"],
+            "is_me": event["player_id"] == player_id,
+            "index": event["index"],
+            "board": event["board"],
+        }
+        for event in room.move_events
+        if after_move is not None and event["sequence"] > after_move
+    ]
     return {
         "room_code": room.code,
         "started": True,
         "board": [{"a": tile.a, "b": tile.b} for tile in game.board],
         "hand": [{"a": tile.a, "b": tile.b} for tile in player.hand],
         "round_number": room.round_number,
-        "score_target": SCORE_TARGET,
+        "score_target": room.score_target,
+        "zero_opponents_target": room.zero_opponents_target,
+        "is_creator": room.creator_id == player_id,
+        "replay": {
+            "offered": room.replay_offered,
+            "accepted_count": len(room.replay_accepted),
+            "required_count": len(room.players) - 1,
+            "accepted_by_me": player_id in room.replay_accepted,
+        },
         "last_round": room.last_round,
+        "move_sequence": room.move_sequence,
+        "moves": moves,
+        "opening_tile": (
+            {"a": game.opening_tile.a, "b": game.opening_tile.b}
+            if not game.board and game.opening_tile
+            else None
+        ),
         "players": [
             {
                 "name": current.name,
                 "count": len(current.hand),
                 "score": room.scores.get(current.id, 0),
+                "target": _target_for_player(room, current),
                 "is_me": current.id == player_id,
                 "is_current": current.id == game.current_player.id,
             }
@@ -107,6 +154,33 @@ def room_state(room: Room, player_id: str) -> dict:
         "left_end": game.left_end,
         "right_end": game.right_end,
     }
+
+
+def _target_for_player(room: Room, player: Player) -> int:
+    if all(
+        room.scores.get(opponent.id, 0) == 0
+        for opponent in room.players
+        if opponent.id != player.id
+    ):
+        return room.zero_opponents_target
+    return room.score_target
+
+
+def record_move(room: Room, player_id: str, player_name: str, side: str) -> None:
+    room.move_sequence += 1
+    room.move_events.append(
+        {
+            "sequence": room.move_sequence,
+            "player_id": player_id,
+            "player_name": player_name,
+            "side": side,
+            "index": 0 if side == "left" else len(room.game.board) - 1,
+            "board": [
+                {"a": tile.a, "b": tile.b}
+                for tile in room.game.board
+            ],
+        }
+    )
 
 
 def finish_round(room: Room) -> None:
@@ -121,11 +195,30 @@ def finish_round(room: Room) -> None:
         "points": result.points,
         "blocked": result.blocked,
         "tied": result.tied,
+        "direct_win": result.direct_win,
     }
 
-    if winner is not None and room.scores[winner.id] >= SCORE_TARGET:
-        room.match_winner_id = winner.id
-        return
+    if winner is not None:
+        winner_target = _target_for_player(room, winner)
+        if result.direct_win or room.scores[winner.id] >= winner_target:
+            room.match_winner_id = winner.id
+            return
 
+    room.starter_index = (room.starter_index + 1) % len(room.players)
     room.round_number += 1
-    room.game = DominoGame(room.players)
+    room.game = DominoGame(room.players, starting_player_idx=room.starter_index)
+
+
+def restart_match(room: Room) -> None:
+    room.scores = {player.id: 0 for player in room.players}
+    room.round_number = 1
+    room.starter_index = 0
+    room.match_winner_id = None
+    room.last_round = None
+    room.match_id = secrets.token_hex(16)
+    room.history_saved = False
+    room.replay_offered = False
+    room.replay_accepted.clear()
+    room.move_events.clear()
+    room.game = DominoGame(room.players, choose_smallest_double=True)
+    room.starter_index = room.game.current_idx
