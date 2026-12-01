@@ -52,6 +52,25 @@
           Points pour gagner si les deux adversaires ont 0 point
         </label>
         <input id="zero-opponents-target-input" type="number" min="1" value="120" required>
+        <label for="minimum-points-input">
+          Minimum de points dans une manche gagnée avant d’activer le score
+        </label>
+        <input id="minimum-points-input" type="number" min="0" value="0" required>
+        <div class="checkbox-option">
+          <input id="double-six-input" type="checkbox" checked>
+          <label for="double-six-input">
+            Victoire immédiate si le dernier domino est le double-six
+          </label>
+        </div>
+        <div class="checkbox-option">
+          <input id="date-points-direct-win-input" type="checkbox" checked>
+          <label for="date-points-direct-win-input">
+            Victoire immédiate si les points de la manche égalent le jour du mois
+          </label>
+        </div>
+        <p class="rule-help">
+          Exemple : le 25 du mois, une manche de 25 points donne la victoire directe.
+        </p>
         <div class="menu-actions">
           <button type="submit">Créer et attendre les joueurs</button>
           <button id="create-back-btn" type="button" class="secondary">Retour</button>
@@ -96,7 +115,15 @@
       </section>
       <section id="opponents"></section>
       <div id="board-wrap">
-        <section id="board"></section>
+        <section id="board">
+          <div id="board-content"></div>
+        </section>
+        <div id="board-zoom-controls" aria-label="Zoom du plateau">
+          <button id="zoom-out-btn" type="button" aria-label="Dézoomer">−</button>
+          <output id="board-zoom-value" aria-live="polite">100 %</output>
+          <button id="zoom-in-btn" type="button" aria-label="Zoomer">+</button>
+          <button id="zoom-reset-btn" type="button" class="secondary">Réinitialiser</button>
+        </div>
         <div id="placement-options" hidden>
           <button id="place-left-btn" type="button">Poser à gauche</button>
           <button id="place-right-btn" type="button">Poser à droite</button>

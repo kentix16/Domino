@@ -1,6 +1,7 @@
 import secrets
 import threading
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Optional
 
 from flask import session
@@ -24,8 +25,12 @@ class Room:
     history_saved: bool = False
     game: Optional[DominoGame] = None
     scores: dict[str, int] = field(default_factory=dict)
+    minimum_points_to_activate: int = 0
+    scoring_activated: set[str] = field(default_factory=set)
     score_target: int = SCORE_TARGET
     zero_opponents_target: int = SCORE_TARGET
+    double_six_direct_win: bool = True
+    date_points_direct_win: bool = True
     round_number: int = 1
     starter_index: int = 0
     match_winner_id: Optional[str] = None
@@ -84,6 +89,10 @@ def room_state(
             "round_number": room.round_number,
             "score_target": room.score_target,
             "zero_opponents_target": room.zero_opponents_target,
+            "minimum_points_to_activate": room.minimum_points_to_activate,
+            "double_six_direct_win": room.double_six_direct_win,
+            "date_points_direct_win": room.date_points_direct_win,
+            "date_points_target": date.today().day,
             "is_creator": room.creator_id == player_id,
             "move_sequence": room.move_sequence,
             "players": [
@@ -92,6 +101,7 @@ def room_state(
                     "is_me": player.id == player_id,
                     "score": room.scores.get(player.id, 0),
                     "target": _target_for_player(room, player),
+                    "scoring_activated": player.id in room.scoring_activated,
                 }
                 for player in room.players
             ],
@@ -122,6 +132,10 @@ def room_state(
         "round_number": room.round_number,
         "score_target": room.score_target,
         "zero_opponents_target": room.zero_opponents_target,
+        "minimum_points_to_activate": room.minimum_points_to_activate,
+        "double_six_direct_win": room.double_six_direct_win,
+        "date_points_direct_win": room.date_points_direct_win,
+        "date_points_target": date.today().day,
         "is_creator": room.creator_id == player_id,
         "replay": {
             "offered": room.replay_offered,
@@ -143,6 +157,7 @@ def room_state(
                 "count": len(current.hand),
                 "score": room.scores.get(current.id, 0),
                 "target": _target_for_player(room, current),
+                "scoring_activated": current.id in room.scoring_activated,
                 "is_me": current.id == player_id,
                 "is_current": current.id == game.current_player.id,
             }
@@ -186,21 +201,41 @@ def record_move(room: Room, player_id: str, player_name: str, side: str) -> None
 def finish_round(room: Room) -> None:
     result = room.game.score_round()
     winner = result.winner
+    points_awarded = 0
+    scoring_activated = winner is not None and winner.id in room.scoring_activated
     if winner is not None:
-        room.scores[winner.id] = room.scores.get(winner.id, 0) + result.points
+        if scoring_activated or result.points >= room.minimum_points_to_activate:
+            points_awarded = result.points
+            room.scores[winner.id] = room.scores.get(winner.id, 0) + points_awarded
+            room.scoring_activated.add(winner.id)
+            scoring_activated = True
 
+    date_points_target = date.today().day
+    direct_win_reason = None
+    if result.direct_win and room.double_six_direct_win:
+        direct_win_reason = "double_six"
+    elif (
+        room.date_points_direct_win
+        and result.points == date_points_target
+    ):
+        direct_win_reason = "date_points"
+    direct_win = direct_win_reason is not None
     room.last_round = {
         "number": room.round_number,
         "winner": winner.name if winner else None,
-        "points": result.points,
+        "points": points_awarded,
+        "round_points": result.points,
+        "points_locked": winner is not None and not scoring_activated,
         "blocked": result.blocked,
         "tied": result.tied,
-        "direct_win": result.direct_win,
+        "direct_win": direct_win,
+        "direct_win_reason": direct_win_reason,
+        "date_points_target": date_points_target,
     }
 
     if winner is not None:
         winner_target = _target_for_player(room, winner)
-        if result.direct_win or room.scores[winner.id] >= winner_target:
+        if direct_win or room.scores[winner.id] >= winner_target:
             room.match_winner_id = winner.id
             return
 
@@ -211,6 +246,7 @@ def finish_round(room: Room) -> None:
 
 def restart_match(room: Room) -> None:
     room.scores = {player.id: 0 for player in room.players}
+    room.scoring_activated.clear()
     room.round_number = 1
     room.starter_index = 0
     room.match_winner_id = None

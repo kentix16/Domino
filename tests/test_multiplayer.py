@@ -2,6 +2,8 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import date
+from unittest.mock import patch
 
 from domino_web import create_app
 from domino_web.game_state import ROOMS
@@ -46,7 +48,9 @@ class MultiplayerTests(unittest.TestCase):
         self.register(self.host, "Alice")
         self.register(self.player_two, "Bob")
         self.register(self.player_three, "Charlie")
-        waiting = self.host.post("/api/new", json=rules or {}).get_json()
+        game_rules = {"date_points_direct_win": False}
+        game_rules.update(rules or {})
+        waiting = self.host.post("/api/new", json=game_rules).get_json()
         self.assertFalse(waiting["started"])
         self.assertNotIn("hand", waiting)
 
@@ -265,6 +269,13 @@ class MultiplayerTests(unittest.TestCase):
         response = self.host.post("/api/new", json={})
         self.assertEqual(response.status_code, 401)
 
+    def test_calendar_day_direct_win_is_enabled_by_default(self):
+        self.register(self.host, "Alice")
+
+        state = self.host.post("/api/new", json={}).get_json()
+
+        self.assertTrue(state["date_points_direct_win"])
+
     def test_match_history_is_per_user_and_includes_opponents(self):
         room_code = self.create_started_game(
             rules={"score_target": 1, "zero_opponents_target": 1}
@@ -310,15 +321,31 @@ class MultiplayerTests(unittest.TestCase):
 
     def test_creator_configures_and_shares_match_targets(self):
         room_code = self.create_started_game(
-            rules={"score_target": 150, "zero_opponents_target": 45}
+            rules={
+                "score_target": 150,
+                "zero_opponents_target": 45,
+                "minimum_points_to_activate": 25,
+                "double_six_direct_win": False,
+                "date_points_direct_win": True,
+            }
         )
         waiting_state = self.host.get("/api/state").get_json()
         joined_state = self.player_two.get("/api/state").get_json()
 
         self.assertEqual(waiting_state["score_target"], 150)
         self.assertEqual(waiting_state["zero_opponents_target"], 45)
+        self.assertEqual(waiting_state["minimum_points_to_activate"], 25)
+        self.assertFalse(waiting_state["double_six_direct_win"])
+        self.assertTrue(waiting_state["date_points_direct_win"])
         self.assertEqual(joined_state["score_target"], 150)
         self.assertEqual(joined_state["zero_opponents_target"], 45)
+        self.assertEqual(joined_state["minimum_points_to_activate"], 25)
+        self.assertFalse(joined_state["double_six_direct_win"])
+        self.assertTrue(joined_state["date_points_direct_win"])
+        self.assertEqual(
+            [player["score"] for player in joined_state["players"]],
+            [0, 0, 0],
+        )
         self.assertEqual(ROOMS[room_code].score_target, 150)
 
     def test_game_creation_rejects_non_positive_or_non_integer_targets(self):
@@ -328,6 +355,10 @@ class MultiplayerTests(unittest.TestCase):
             {"score_target": 0},
             {"score_target": True},
             {"zero_opponents_target": 20.5},
+            {"minimum_points_to_activate": -1},
+            {"minimum_points_to_activate": 2.5},
+            {"double_six_direct_win": 1},
+            {"date_points_direct_win": 1},
         ):
             with self.subTest(rules=rules):
                 response = self.host.post("/api/new", json=rules)
@@ -392,9 +423,169 @@ class MultiplayerTests(unittest.TestCase):
         self.assertEqual(state["winner"], "Alice")
         self.assertTrue(state["last_round"]["direct_win"])
 
+    def test_double_six_direct_win_can_be_disabled(self):
+        room_code = self.create_started_game(
+            rules={
+                "score_target": 100,
+                "zero_opponents_target": 100,
+                "double_six_direct_win": False,
+            }
+        )
+        room = ROOMS[room_code]
+        room.game.players[0].hand = [Tile(6, 6)]
+        room.game.players[1].hand = [Tile(0, 1)]
+        room.game.players[2].hand = [Tile(2, 3)]
+
+        response = self.host.post(
+            "/api/play",
+            json={"a": 6, "b": 6, "side": "right"},
+        )
+        state = response.get_json()
+
+        self.assertFalse(state["finished"])
+        self.assertFalse(state["last_round"]["direct_win"])
+        self.assertEqual(state["round_number"], 2)
+        self.assertEqual(state["players"][0]["score"], 6)
+
+    def test_round_points_matching_day_of_month_win_even_below_activation_threshold(self):
+        room_code = self.create_started_game(
+            rules={
+                "score_target": 100,
+                "zero_opponents_target": 100,
+                "minimum_points_to_activate": 25,
+                "double_six_direct_win": False,
+                "date_points_direct_win": True,
+            }
+        )
+        room = ROOMS[room_code]
+        room.game.players[0].hand = [Tile(1, 2)]
+        room.game.players[1].hand = [Tile(0, 1)]
+        room.game.players[2].hand = [Tile(2, 3)]
+
+        with patch("domino_web.game_state.date") as mocked_date:
+            mocked_date.today.return_value = date(2026, 12, 6)
+            response = self.host.post(
+                "/api/play",
+                json={"a": 1, "b": 2, "side": "right"},
+            )
+        state = response.get_json()
+
+        self.assertTrue(state["finished"])
+        self.assertEqual(state["winner"], "Alice")
+        self.assertTrue(state["last_round"]["direct_win"])
+        self.assertEqual(state["last_round"]["direct_win_reason"], "date_points")
+        self.assertEqual(state["last_round"]["round_points"], 6)
+        self.assertEqual(state["last_round"]["points"], 0)
+        self.assertEqual(state["players"][0]["score"], 0)
+
+    def test_date_direct_win_requires_an_exact_match(self):
+        room_code = self.create_started_game(
+            rules={
+                "score_target": 100,
+                "zero_opponents_target": 100,
+                "minimum_points_to_activate": 25,
+                "double_six_direct_win": False,
+                "date_points_direct_win": True,
+            }
+        )
+        room = ROOMS[room_code]
+        room.game.players[0].hand = [Tile(1, 2)]
+        room.game.players[1].hand = [Tile(0, 1)]
+        room.game.players[2].hand = [Tile(2, 4)]
+
+        with patch("domino_web.game_state.date") as mocked_date:
+            mocked_date.today.return_value = date(2026, 12, 6)
+            response = self.host.post(
+                "/api/play",
+                json={"a": 1, "b": 2, "side": "right"},
+            )
+        state = response.get_json()
+
+        self.assertFalse(state["finished"])
+        self.assertEqual(state["last_round"]["round_points"], 7)
+        self.assertFalse(state["last_round"]["direct_win"])
+        self.assertEqual(state["players"][0]["score"], 0)
+
+    def test_first_win_below_activation_threshold_awards_no_points(self):
+        room_code = self.create_started_game(
+            rules={
+                "score_target": 100,
+                "zero_opponents_target": 100,
+                "minimum_points_to_activate": 25,
+            }
+        )
+        room = ROOMS[room_code]
+        room.game.players[0].hand = [Tile(1, 2)]
+        room.game.players[1].hand = [Tile(6, 6)]
+        room.game.players[2].hand = [Tile(6, 5), Tile(1, 0)]
+
+        response = self.host.post(
+            "/api/play",
+            json={"a": 1, "b": 2, "side": "right"},
+        )
+        state = response.get_json()
+
+        self.assertFalse(state["finished"])
+        self.assertEqual(state["last_round"]["round_points"], 24)
+        self.assertEqual(state["last_round"]["points"], 0)
+        self.assertTrue(state["last_round"]["points_locked"])
+        self.assertEqual(state["players"][0]["score"], 0)
+        self.assertFalse(state["players"][0]["scoring_activated"])
+
+        room.game.current_idx = 0
+        room.game.players[0].hand = [Tile(0, 0)]
+        room.game.players[1].hand = [Tile(1, 2)]
+        room.game.players[2].hand = [Tile(0, 3)]
+        second_win = self.host.post(
+            "/api/play",
+            json={"a": 0, "b": 0, "side": "right"},
+        ).get_json()
+
+        self.assertEqual(second_win["last_round"]["round_points"], 6)
+        self.assertEqual(second_win["last_round"]["points"], 0)
+        self.assertEqual(second_win["players"][0]["score"], 0)
+        self.assertFalse(second_win["players"][0]["scoring_activated"])
+
+    def test_qualifying_win_activates_future_points_for_that_player(self):
+        room_code = self.create_started_game(
+            rules={
+                "score_target": 100,
+                "zero_opponents_target": 100,
+                "minimum_points_to_activate": 25,
+            }
+        )
+        room = ROOMS[room_code]
+        room.game.players[0].hand = [Tile(1, 2)]
+        room.game.players[1].hand = [Tile(6, 6)]
+        room.game.players[2].hand = [Tile(6, 5), Tile(2, 1)]
+
+        first_win = self.host.post(
+            "/api/play",
+            json={"a": 1, "b": 2, "side": "right"},
+        ).get_json()
+        self.assertEqual(first_win["players"][0]["score"], 26)
+        self.assertTrue(first_win["players"][0]["scoring_activated"])
+
+        room.game.current_idx = 0
+        room.game.players[0].hand = [Tile(0, 0)]
+        room.game.players[1].hand = [Tile(1, 2)]
+        room.game.players[2].hand = [Tile(0, 3)]
+        second_win = self.host.post(
+            "/api/play",
+            json={"a": 0, "b": 0, "side": "right"},
+        ).get_json()
+
+        self.assertEqual(second_win["last_round"]["points"], 6)
+        self.assertEqual(second_win["players"][0]["score"], 32)
+        self.assertTrue(second_win["players"][0]["scoring_activated"])
+
     def test_creator_replay_offer_restarts_after_both_other_players_accept(self):
         room_code = self.create_started_game(
-            rules={"score_target": 1, "zero_opponents_target": 1}
+            rules={
+                "score_target": 5,
+                "zero_opponents_target": 5,
+                "minimum_points_to_activate": 5,
+            }
         )
         room = ROOMS[room_code]
         room.game.players[0].hand = [Tile(1, 2)]
@@ -440,7 +631,9 @@ class MultiplayerTests(unittest.TestCase):
         self.assertFalse(state["finished"])
         self.assertEqual(state["round_number"], 1)
         self.assertEqual([player["score"] for player in state["players"]], [0, 0, 0])
-        self.assertEqual(state["score_target"], 1)
+        self.assertFalse(any(player["scoring_activated"] for player in state["players"]))
+        self.assertEqual(state["score_target"], 5)
+        self.assertEqual(state["minimum_points_to_activate"], 5)
         self.assertFalse(state["replay"]["offered"])
         self.assertEqual(state["move_sequence"], ended.get_json()["move_sequence"])
 

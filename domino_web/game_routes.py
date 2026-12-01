@@ -95,6 +95,9 @@ def api_new():
     data = _json_data()
     score_target = data.get("score_target", SCORE_TARGET)
     zero_opponents_target = data.get("zero_opponents_target", SCORE_TARGET)
+    minimum_points_to_activate = data.get("minimum_points_to_activate", 0)
+    double_six_direct_win = data.get("double_six_direct_win", True)
+    date_points_direct_win = data.get("date_points_direct_win", True)
     if (
         not isinstance(score_target, int)
         or isinstance(score_target, bool)
@@ -102,14 +105,18 @@ def api_new():
         or not isinstance(zero_opponents_target, int)
         or isinstance(zero_opponents_target, bool)
         or zero_opponents_target < 1
+        or not isinstance(minimum_points_to_activate, int)
+        or isinstance(minimum_points_to_activate, bool)
+        or minimum_points_to_activate < 0
+        or not isinstance(double_six_direct_win, bool)
+        or not isinstance(date_points_direct_win, bool)
     ):
         return (
             jsonify(
-                {"error": "Les objectifs doivent être des nombres entiers positifs"}
+                {"error": "Les règles de la partie sont invalides"}
             ),
             400,
         )
-
     with LOCK:
         current_room, _ = session_room()
         if current_room is not None and current_room.game is not None and not current_room.game.finished:
@@ -123,8 +130,11 @@ def api_new():
             creator_id=player.id,
             account_ids={player.id: session["user_id"]},
             scores={player.id: 0},
+            minimum_points_to_activate=minimum_points_to_activate,
             score_target=score_target,
             zero_opponents_target=zero_opponents_target,
+            double_six_direct_win=double_six_direct_win,
+            date_points_direct_win=date_points_direct_win,
         )
         ROOMS[code] = room
         session["room_code"] = code

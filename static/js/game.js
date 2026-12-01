@@ -18,9 +18,14 @@ let historyEntries = [];
 const TILE_LONG  = 112;
 const TILE_SHORT = 56;
 const PADDING    = 20;
+const BOARD_LEFT_SHIFT = 16;
 const DOUBLE_SIDE_COMPRESSION = 16;
+const MIN_BOARD_ZOOM = 0.2;
+const MAX_BOARD_ZOOM = 2;
+const BOARD_ZOOM_STEP = 0.2;
 const GRID_COLUMNS = 8;
 const GRID_ROWS = 4;
+let boardZoom = 1;
 
 /* ---------- API ---------- */
 
@@ -102,6 +107,9 @@ async function createGame(event) {
     state = await postJson("/api/new", {
       score_target: Number($("#score-target-input").value),
       zero_opponents_target: Number($("#zero-opponents-target-input").value),
+      minimum_points_to_activate: Number($("#minimum-points-input").value),
+      double_six_direct_win: $("#double-six-input").checked,
+      date_points_direct_win: $("#date-points-direct-win-input").checked,
     });
     lastMoveSequence = state.move_sequence || 0;
     lastAnimatedRound = 0;
@@ -166,7 +174,11 @@ function receiveState(data) {
     notifyTurnIfNeeded(state);
   }
   if (state.last_round && state.last_round.number > lastAnimatedRound) {
-    showRoundCelebration(state.last_round, state.finished);
+    showRoundCelebration(
+      state.last_round,
+      state.finished,
+      state.minimum_points_to_activate,
+    );
     lastAnimatedRound = state.last_round.number;
   }
   render();
@@ -208,13 +220,21 @@ function showTurnNotification() {
   }, 2300);
 }
 
-function showRoundCelebration(round, matchFinished) {
+function showRoundCelebration(round, matchFinished, minimumPointsToActivate) {
   const celebration = $("#round-celebration");
   let message;
-  if (round.direct_win) {
+  if (round.direct_win_reason === "date_points") {
+    message =
+      `Victoire directe ! ${round.winner} a marqué ${round.round_points} points, ` +
+      `soit le jour ${round.date_points_target} du mois.`;
+  } else if (round.direct_win_reason === "double_six") {
     message = `Victoire directe ! ${round.winner} gagne avec le double-six final.`;
   } else if (round.tied) {
     message = `Fin de la manche ${round.number} : égalité.`;
+  } else if (round.points_locked) {
+    message =
+      `${round.winner} gagne la manche, mais n’ajoute pas de points : ` +
+      `le seuil de ${minimumPointsToActivate} points n’est pas atteint.`;
   } else if (matchFinished) {
     message = `Partie gagnée ! ${round.winner} remporte la partie.`;
   } else {
@@ -388,8 +408,16 @@ function renderHalf(value) {
 
 function placeTiles(boardData, animatedIndex = null) {
   const container = $("#board");
-  container.innerHTML = "";
-  computeLayout(boardData, container.clientWidth).forEach((t, index) => {
+  const content = $("#board-content");
+  const layoutWidth = container.clientWidth;
+  content.replaceChildren();
+  content.style.width = `${layoutWidth}px`;
+  content.style.height = `${container.clientHeight}px`;
+  const offsetX = Math.max(0, (container.clientWidth * (1 - boardZoom)) / 2);
+  const offsetY = Math.max(0, (container.clientHeight * (1 - boardZoom)) / 2);
+  content.style.transform =
+    `translate(${offsetX}px, ${offsetY}px) scale(${boardZoom})`;
+  computeLayout(boardData, layoutWidth).forEach((t, index) => {
     const el = document.createElement("div");
     el.className = "tile placed";
     if (index === animatedIndex) el.classList.add("tile-entering");
@@ -405,8 +433,18 @@ function placeTiles(boardData, animatedIndex = null) {
     el.style.height = h + "px";
 
     el.innerHTML = renderHalf(t.a) + renderHalf(t.b);
-    container.appendChild(el);
+    content.appendChild(el);
   });
+}
+
+function setBoardZoom(value) {
+  boardZoom = Math.round(
+    Math.min(MAX_BOARD_ZOOM, Math.max(MIN_BOARD_ZOOM, value)) * 10
+  ) / 10;
+  $("#board-zoom-value").textContent = `${Math.round(boardZoom * 100)} %`;
+  $("#zoom-out-btn").disabled = boardZoom <= MIN_BOARD_ZOOM;
+  $("#zoom-in-btn").disabled = boardZoom >= MAX_BOARD_ZOOM;
+  if (state && state.started) placeTiles(state.board);
 }
 
 /* ---------- Clic sur une tuile de la main ---------- */
@@ -488,9 +526,15 @@ function render() {
   $("#waiting-message").textContent = state.started
     ? "La partie a commencé."
     : `En attente des joueurs (${state.players.length}/${state.required_players})…`;
+  const scoreActivationRule = state.minimum_points_to_activate
+    ? `Le score d’un joueur s’active après une manche gagnée avec au moins ${state.minimum_points_to_activate} points.`
+    : "Le score est actif dès la première manche.";
   $("#room-rules").textContent =
     `Objectifs : ${state.score_target} points, ou ${state.zero_opponents_target} ` +
-    "si les deux adversaires ont encore 0 point.";
+    `si les deux adversaires ont encore 0 point. ${scoreActivationRule} ` +
+    `Victoire directe au double-six : ${state.double_six_direct_win ? "activée" : "désactivée"}. ` +
+    `Victoire directe si une manche rapporte ${state.date_points_target} points : ` +
+    `${state.date_points_direct_win ? "activée" : "désactivée"}.`;
 
   if (!state.started) {
     $("#status").textContent = "En attente des joueurs";
@@ -512,17 +556,35 @@ function render() {
     const score = document.createElement("strong");
     score.textContent = `${player.score} / ${player.target}`;
     item.append(name, score);
+    if (
+      state.minimum_points_to_activate > 0 &&
+      !player.scoring_activated
+    ) {
+      const activation = document.createElement("small");
+      activation.textContent =
+        `Score inactif — manche gagnée à ${state.minimum_points_to_activate} pts minimum`;
+      item.appendChild(activation);
+    }
     $("#scoreboard").appendChild(item);
   });
 
   if (state.last_round) {
     const lastRound = state.last_round;
-    if (lastRound.direct_win) {
+    if (lastRound.direct_win_reason === "date_points") {
+      $("#round-message").textContent =
+        `${lastRound.winner} gagne directement : les ${lastRound.round_points} points ` +
+        `de la manche correspondent au jour ${lastRound.date_points_target} du mois.`;
+    } else if (lastRound.direct_win_reason === "double_six") {
       $("#round-message").textContent =
         `${lastRound.winner} gagne la manche avec le double-six final et remporte la partie directement.`;
     } else if (lastRound.tied) {
       $("#round-message").textContent =
         `Manche ${lastRound.number} bloquée à égalité : aucun point marqué.`;
+    } else if (lastRound.points_locked) {
+      $("#round-message").textContent =
+        `${lastRound.winner} gagne la manche avec ${lastRound.round_points} points, ` +
+        `mais le seuil de ${state.minimum_points_to_activate} points n’est pas atteint : ` +
+        "aucun point n’est ajouté au score.";
     } else {
       const roundResult = lastRound.blocked
         ? `${lastRound.winner} gagne la manche bloquée avec le moins de points en main`
@@ -708,6 +770,9 @@ function computeLayout(board, containerWidth) {
         tile.x += PADDING - minX;
       });
     }
+    result.forEach(tile => {
+      tile.x -= BOARD_LEFT_SHIFT;
+    });
   }
 
   return result;
@@ -733,6 +798,9 @@ $("#back-btn").onclick = showLobbyMenu;
 $("#leave-room-btn").onclick = leaveRoom;
 $("#logout-btn").onclick = logout;
 $("#pass-btn").onclick = pass;
+$("#zoom-out-btn").onclick = () => setBoardZoom(boardZoom - BOARD_ZOOM_STEP);
+$("#zoom-in-btn").onclick = () => setBoardZoom(boardZoom + BOARD_ZOOM_STEP);
+$("#zoom-reset-btn").onclick = () => setBoardZoom(1);
 $("#replay-offer-btn").onclick = () => respondToReplay("offer");
 $("#replay-accept-btn").onclick = () => respondToReplay("accept");
 $("#replay-decline-btn").onclick = () => respondToReplay("decline");

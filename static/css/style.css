@@ -53,6 +53,18 @@ h1 { margin: 0; letter-spacing: 2px; }
   border-radius: 8px;
   font-size: 16px;
 }
+#create-form .checkbox-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+#create-form .checkbox-option input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  padding: 0;
+}
+#create-form .checkbox-option label { margin: 0; }
 #auth-form button { margin-top: 10px; }
 #history-panel h2 { margin: 0 0 20px; text-align: center; }
 #history-list {
@@ -203,9 +215,33 @@ h1 { margin: 0; letter-spacing: 2px; }
   min-height: 488px;
   background: rgba(0,0,0,.25);
   border-radius: 16px;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow: auto;
   padding: 0;
+}
+#board-content {
+  position: relative;
+  transform-origin: top left;
+}
+#board-zoom-controls {
+  position: absolute;
+  right: 12px;
+  bottom: 32px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 12px;
+  background: rgba(0,0,0,.7);
+}
+#board-zoom-controls button {
+  min-width: 40px;
+  padding: 8px 12px;
+}
+#board-zoom-controls output {
+  min-width: 54px;
+  text-align: center;
+  font-weight: 700;
 }
 #placement-options {
   position: absolute;
