@@ -109,9 +109,11 @@
       <p id="round-message" role="status"></p>
       <section id="voice-controls" class="voice-panel" hidden aria-label="Chat vocal">
         <h2>Chat vocal</h2>
-        <p>Ton micro est coupé par défaut. L’audio est transmis directement aux autres joueurs.</p>
+        <p>Chaque joueur doit activer son micro ; il est coupé par défaut. L’audio est transmis directement aux autres joueurs.</p>
         <button id="voice-toggle-btn" type="button" aria-pressed="false">Activer mon micro</button>
         <p id="voice-status" role="status" aria-live="polite">Micro désactivé</p>
+        <button id="voice-listen-btn" type="button" hidden>Activer l’écoute</button>
+        <p id="voice-listen-status" role="status" aria-live="polite"></p>
         <div id="voice-audio" class="voice-audio" aria-label="Audio des autres joueurs"></div>
       </section>
       <section id="replay-controls" hidden aria-live="polite">

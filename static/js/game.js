@@ -101,6 +101,8 @@ function closeVoiceConnections() {
   voiceRemoteStreams.clear();
   voiceAudioElements.clear();
   $("#voice-audio").replaceChildren();
+  $("#voice-listen-btn").hidden = true;
+  $("#voice-listen-status").textContent = "";
   if (voiceLocalStream) {
     voiceLocalStream.getTracks().forEach(track => track.stop());
     voiceLocalStream = null;
@@ -108,6 +110,36 @@ function closeVoiceConnections() {
   voiceSignalCursor = 0;
   voiceStatusError = null;
   updateVoiceStatus();
+}
+
+function showPlaybackBlocked() {
+  $("#voice-listen-btn").hidden = false;
+  $("#voice-listen-status").textContent =
+    "Le navigateur bloque le son reçu. Clique sur « Activer l’écoute » pour l’autoriser.";
+}
+
+function playRemoteAudio(audio) {
+  audio.play().then(() => {
+    if ([...voiceAudioElements.values()].every(element => !element.paused)) {
+      $("#voice-listen-btn").hidden = true;
+      $("#voice-listen-status").textContent = "";
+    }
+  }).catch(showPlaybackBlocked);
+}
+
+function enableVoicePlayback() {
+  const audioElements = [...voiceAudioElements.values()];
+  if (!audioElements.length) {
+    $("#voice-listen-status").textContent =
+      "Aucun son reçu pour le moment. Vérifie que les autres joueurs ont activé leur micro.";
+    return;
+  }
+  Promise.all(audioElements.map(audio => audio.play()))
+    .then(() => {
+      $("#voice-listen-btn").hidden = true;
+      $("#voice-listen-status").textContent = "";
+    })
+    .catch(showPlaybackBlocked);
 }
 
 function resetVoiceConnections() {
@@ -175,14 +207,13 @@ function ensureVoicePeer(player) {
       audio = document.createElement("audio");
       audio.autoplay = true;
       audio.playsInline = true;
+      audio.volume = 1;
       audio.setAttribute("aria-label", `Voix de ${player.name}`);
       $("#voice-audio").appendChild(audio);
       voiceAudioElements.set(player.player_key, audio);
     }
     audio.srcObject = stream;
-    audio.play().catch(() => {
-      setVoiceStatus("Clique sur « Activer mon micro » pour autoriser la lecture audio.");
-    });
+    playRemoteAudio(audio);
   };
   peerConnection.onconnectionstatechange = updateVoiceStatus;
   return peerConnection;
@@ -367,9 +398,7 @@ async function toggleVoice() {
         throw error;
       }
       for (const audio of voiceAudioElements.values()) {
-        audio.play().catch(() => {
-          setVoiceStatus("Le navigateur bloque la lecture audio reçue.", true);
-        });
+        playRemoteAudio(audio);
       }
     }
   } catch (error) {
@@ -1156,6 +1185,7 @@ $("#replay-decline-btn").onclick = () => respondToReplay("decline");
 $("#place-left-btn").onclick = () => placePendingTile("left");
 $("#place-right-btn").onclick = () => placePendingTile("right");
 $("#voice-toggle-btn").onclick = toggleVoice;
+$("#voice-listen-btn").onclick = enableVoicePlayback;
 
 async function restoreSession() {
   const response = await fetch("/api/auth");
