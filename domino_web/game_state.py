@@ -39,8 +39,8 @@ class Room:
     move_events: list[dict] = field(default_factory=list)
     replay_offered: bool = False
     replay_accepted: set[str] = field(default_factory=set)
-    voice_signal_sequence: int = 0
-    voice_signals: list[dict] = field(default_factory=list)
+    closed_by_name: Optional[str] = None
+    closure_acknowledged: set[str] = field(default_factory=set)
 
 
 def session_room() -> tuple[Optional[Room], Optional[str]]:
@@ -62,11 +62,28 @@ def clear_room_session() -> None:
     session.pop("player_id", None)
 
 
+def close_active_room(room: Room, player_id: str) -> str:
+    if room.closed_by_name is None:
+        player = next(player for player in room.players if player.id == player_id)
+        room.closed_by_name = player.name
+    return room.closed_by_name
+
+
+def acknowledge_room_closure(room: Room, player_id: str) -> None:
+    room.closure_acknowledged.add(player_id)
+    if all(
+        player.id in room.closure_acknowledged
+        for player in room.players
+    ):
+        ROOMS.pop(room.code, None)
+
+
 def prepare_logout() -> Optional[str]:
     with LOCK:
-        room, _ = session_room()
+        room, player_id = session_room()
         if room is not None and room.game is not None and not room.game.finished:
-            return "Termine la partie avant de te déconnecter"
+            close_active_room(room, player_id)
+            acknowledge_room_closure(room, player_id)
         clear_room_session()
     return None
 
@@ -82,26 +99,7 @@ def room_state(
     room: Room,
     player_id: str,
     after_move: Optional[int] = None,
-    after_voice: Optional[int] = None,
 ) -> dict:
-    voice_state = (
-        {
-            "voice_sequence": room.voice_signal_sequence,
-            "voice_signals": [
-                {
-                    "sequence": signal["sequence"],
-                    "from_player_id": signal["from_player_id"],
-                    "type": signal["type"],
-                    "data": signal["data"],
-                }
-                for signal in room.voice_signals
-                if signal["to_player_id"] == player_id
-                and signal["sequence"] > after_voice
-            ],
-        }
-        if after_voice is not None
-        else {}
-    )
     if room.game is None:
         return {
             "room_code": room.code,
@@ -127,7 +125,6 @@ def room_state(
                 }
                 for player in room.players
             ],
-            **voice_state,
         }
 
     player = next(player for player in room.players if player.id == player_id)
@@ -192,7 +189,6 @@ def room_state(
         "winner": match_winner.name if match_winner else None,
         "left_end": game.left_end,
         "right_end": game.right_end,
-        **voice_state,
     }
 
 

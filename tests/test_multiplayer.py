@@ -1,3 +1,5 @@
+import base64
+import json
 import os
 import sqlite3
 import tempfile
@@ -19,6 +21,9 @@ class MultiplayerTests(unittest.TestCase):
                 "DATABASE": database_path,
                 "SECRET_KEY": "test-secret",
                 "TESTING": True,
+                "LIVEKIT_URL": "wss://voice.example.test",
+                "LIVEKIT_API_KEY": "test-api-key",
+                "LIVEKIT_API_SECRET": "test-livekit-api-secret-for-testing-only",
             }
         )
         ROOMS.clear()
@@ -68,72 +73,83 @@ class MultiplayerTests(unittest.TestCase):
             room.starter_index = 0
         return waiting["room_code"]
 
-    def test_voice_signals_are_delivered_only_to_the_intended_player(self):
-        self.create_started_game()
+    def test_livekit_token_is_scoped_to_the_current_player_and_room(self):
+        room_code = self.create_started_game()
         host_state = self.host.get("/api/state").get_json()
-        bob_id = next(
-            player["player_key"]
-            for player in host_state["players"]
-            if player["name"] == "Bob"
-        )
         host_id = next(
             player["player_key"]
             for player in host_state["players"]
             if player["is_me"]
         )
-        offer = {"type": "offer", "sdp": "v=0\r\n"}
 
-        sent = self.host.post(
-            "/api/voice/signal",
-            json={"to_player_id": bob_id, "type": "offer", "data": offer},
-        )
+        response = self.host.get("/api/voice/token")
 
-        self.assertEqual(sent.status_code, 200, sent.get_json())
-        bob_state = self.player_two.get(
-            "/api/state?after_voice=0"
-        ).get_json()
-        bob_state_after_signal = self.player_two.get(
-            "/api/state?after_voice=1"
-        ).get_json()
-        charlie_state = self.player_three.get(
-            "/api/state?after_voice=0"
-        ).get_json()
+        self.assertEqual(response.status_code, 200, response.get_json())
+        payload = response.get_json()
+        token_payload = payload["token"].split(".")[1]
+        token_payload += "=" * (-len(token_payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(token_payload))
+        self.assertEqual(payload["url"], "wss://voice.example.test")
+        self.assertEqual(claims["sub"], host_id)
+        self.assertEqual(claims["video"]["room"], f"domino-{room_code}")
+        self.assertTrue(claims["video"]["roomJoin"])
+        self.assertTrue(claims["video"]["canPublish"])
+        self.assertTrue(claims["video"]["canSubscribe"])
         self.assertEqual(
-            bob_state["voice_signals"],
-            [
-                {
-                    "sequence": 1,
-                    "from_player_id": host_id,
-                    "type": "offer",
-                    "data": offer,
-                }
-            ],
+            claims["video"]["canPublishSources"],
+            ["microphone"],
         )
-        self.assertEqual(bob_state_after_signal["voice_signals"], [])
-        self.assertEqual(charlie_state["voice_signals"], [])
 
-    def test_voice_signals_reject_invalid_targets_and_payloads(self):
+    def test_livekit_token_requires_server_credentials(self):
+        self.create_started_game()
+        self.app.config["LIVEKIT_API_SECRET"] = ""
+
+        response = self.host.get("/api/voice/token")
+
+        self.assertEqual(response.status_code, 503)
+
+    def test_leaving_active_game_notifies_players_and_returns_them_to_lobby(self):
+        room_code = self.create_started_game()
+
+        response = self.host.post("/api/leave", json={})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["room_closed"])
+        self.assertEqual(self.host.get("/api/state").status_code, 204)
+        blocked_move = self.player_two.post(
+            "/api/pass",
+            json={"after_move": 0},
+        )
+        self.assertEqual(blocked_move.status_code, 410)
+
+        bob_notice = self.player_two.get("/api/state")
+        charlie_notice = self.player_three.get("/api/state")
+
+        self.assertEqual(
+            bob_notice.get_json(),
+            {"room_closed": True, "ended_by": "Alice"},
+        )
+        self.assertEqual(
+            charlie_notice.get_json(),
+            {"room_closed": True, "ended_by": "Alice"},
+        )
+        self.assertNotIn(room_code, ROOMS)
+        self.assertEqual(self.player_two.get("/api/state").status_code, 204)
+        self.assertEqual(self.player_three.get("/api/state").status_code, 204)
+
+    def test_logging_out_during_active_game_notifies_remaining_players(self):
         self.create_started_game()
 
-        invalid_target = self.host.post(
-            "/api/voice/signal",
-            json={
-                "to_player_id": "not-in-the-room",
-                "type": "candidate",
-                "data": {"candidate": "candidate:1"},
-            },
-        )
-        invalid_offer = self.host.post(
-            "/api/voice/signal",
-            json={
-                "to_player_id": ROOMS[next(iter(ROOMS))].players[1].id,
-                "type": "offer",
-                "data": {"type": "answer", "sdp": "v=0\r\n"},
-            },
-        )
+        response = self.host.post("/api/logout", json={})
 
-        self.assertEqual(invalid_target.status_code, 400)
-        self.assertEqual(invalid_offer.status_code, 400)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["ok"])
+        for client in (self.player_two, self.player_three):
+            notice = client.get("/api/state")
+            self.assertEqual(
+                notice.get_json(),
+                {"room_closed": True, "ended_by": "Alice"},
+            )
 
     def test_account_creation_hashes_password_and_login_checks_it(self):
         self.register(self.host, "Alice")

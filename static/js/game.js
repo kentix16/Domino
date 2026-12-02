@@ -15,15 +15,13 @@ let lastNotifiedTurnKey = null;
 let historyEntries = [];
 let voiceRoomCode = null;
 let voicePlayerId = null;
-let voiceSignalCursor = 0;
 let voiceGeneration = 0;
-let voiceLocalStream = null;
 let voiceToggleInProgress = false;
 let voiceStatusError = null;
-let voicePeers = new Map();
-let voiceOfferStarted = new Set();
-let voicePendingCandidates = new Map();
-let voiceRemoteStreams = new Map();
+let voiceRoom = null;
+let voiceConnectPromise = null;
+let voiceConnected = false;
+let voiceMicrophoneEnabled = false;
 let voiceAudioElements = new Map();
 
 /* ---------- Constantes de layout ---------- */
@@ -64,50 +62,50 @@ function setVoiceStatus(message, isError = false) {
 }
 
 function updateVoiceStatus() {
-  const enabled = Boolean(
-    voiceLocalStream &&
-    voiceLocalStream.getAudioTracks().some(track => track.readyState === "live")
-  );
   const button = $("#voice-toggle-btn");
-  button.textContent = enabled ? "Couper mon micro" : "Activer mon micro";
-  button.setAttribute("aria-pressed", String(enabled));
-  button.disabled =
-    voiceToggleInProgress || typeof RTCPeerConnection === "undefined";
-
-  const connections = [...voicePeers.values()].map(peer => peer.connectionState);
-  const connectedCount = connections.filter(status => status === "connected").length;
-  const failed = connections.includes("failed");
-  const suffix = failed
-    ? " — Connexion audio impossible avec un joueur."
-    : connections.length && connectedCount < connections.length
-    ? " — Connexion aux autres joueurs en cours…"
-    : connections.length
-    ? " — Connecté aux autres joueurs."
+  button.textContent = voiceMicrophoneEnabled
+    ? "Couper mon micro"
+    : "Activer mon micro";
+  button.setAttribute("aria-pressed", String(voiceMicrophoneEnabled));
+  button.disabled = voiceToggleInProgress || !voiceConnected;
+  const suffix = voiceConnected
+    ? " — Connecté au salon vocal."
+    : voiceConnectPromise
+    ? " — Connexion au salon vocal en cours…"
+    : voiceRoomCode && !voiceStatusError
+    ? " — Reconnexion au salon vocal en cours…"
     : "";
   const message = voiceStatusError
     ? `${voiceStatusError}${suffix}`
-    : `${enabled ? "Micro activé" : "Micro désactivé"}${suffix}`;
+    : `${voiceMicrophoneEnabled ? "Micro activé" : "Micro désactivé"}${suffix}`;
   const status = $("#voice-status");
   status.textContent = message;
   status.classList.toggle("voice-error", Boolean(voiceStatusError));
 }
 
+function disconnectLiveKitRoom(room) {
+  return room.disconnect().catch(error => {
+    console.error("Échec de la fermeture du salon vocal", error);
+  });
+}
+
 function closeVoiceConnections() {
   voiceGeneration += 1;
-  voicePeers.forEach(peer => peer.close());
-  voicePeers.clear();
-  voiceOfferStarted.clear();
-  voicePendingCandidates.clear();
-  voiceRemoteStreams.clear();
+  const room = voiceRoom;
+  voiceRoom = null;
+  voiceConnectPromise = null;
+  voiceConnected = false;
+  voiceMicrophoneEnabled = false;
+  if (room) disconnectLiveKitRoom(room);
+  voiceAudioElements.forEach(audio => {
+    audio.srcObject = null;
+    audio.remove();
+  });
   voiceAudioElements.clear();
   $("#voice-audio").replaceChildren();
   $("#voice-listen-btn").hidden = true;
   $("#voice-listen-status").textContent = "";
-  if (voiceLocalStream) {
-    voiceLocalStream.getTracks().forEach(track => track.stop());
-    voiceLocalStream = null;
-  }
-  voiceSignalCursor = 0;
+  $("#voice-retry-btn").hidden = true;
   voiceStatusError = null;
   updateVoiceStatus();
 }
@@ -134,7 +132,9 @@ function enableVoicePlayback() {
       "Aucun son reçu pour le moment. Vérifie que les autres joueurs ont activé leur micro.";
     return;
   }
-  Promise.all(audioElements.map(audio => audio.play()))
+  const playbackAttempts = audioElements.map(audio => audio.play());
+  if (voiceRoom) playbackAttempts.push(voiceRoom.startAudio());
+  Promise.all(playbackAttempts)
     .then(() => {
       $("#voice-listen-btn").hidden = true;
       $("#voice-listen-status").textContent = "";
@@ -148,92 +148,100 @@ function resetVoiceConnections() {
   voicePlayerId = null;
 }
 
-function audioSender(peerConnection) {
-  const transceiver = peerConnection
-    .getTransceivers()
-    .find(item => item.receiver.track.kind === "audio");
-  return transceiver ? transceiver.sender : null;
-}
-
-async function replaceLocalAudioTrack(peerConnection, track) {
-  const sender = audioSender(peerConnection);
-  if (!sender) throw new Error("Piste audio WebRTC introuvable");
-  await sender.replaceTrack(track);
-}
-
-async function attachLocalAudioTrack(peerConnection) {
-  const track = voiceLocalStream
-    ? voiceLocalStream.getAudioTracks()[0] || null
-    : null;
-  await replaceLocalAudioTrack(peerConnection, track);
-}
-
-async function sendVoiceSignal(toPlayerId, type, data) {
-  await postJson("/api/voice/signal", {
-    to_player_id: toPlayerId,
-    type,
-    data,
-  });
-}
-
-function ensureVoicePeer(player) {
-  const existing = voicePeers.get(player.player_key);
-  if (existing) return existing;
-
-  const peerConnection = new RTCPeerConnection({
-    iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
-  });
-  peerConnection.addTransceiver("audio", { direction: "sendrecv" });
-  voicePeers.set(player.player_key, peerConnection);
-  const peerRoomCode = voiceRoomCode;
-
-  peerConnection.onicecandidate = event => {
-    if (
-      !event.candidate ||
-      voiceRoomCode !== peerRoomCode ||
-      voicePeers.get(player.player_key) !== peerConnection
-    ) return;
-    sendVoiceSignal(
-      player.player_key,
-      "candidate",
-      event.candidate.toJSON(),
-    ).catch(error => setVoiceStatus(error.message, true));
-  };
-  peerConnection.ontrack = event => {
-    const stream = event.streams[0] || new MediaStream([event.track]);
-    voiceRemoteStreams.set(player.player_key, stream);
-    let audio = voiceAudioElements.get(player.player_key);
-    if (!audio) {
-      audio = document.createElement("audio");
-      audio.autoplay = true;
-      audio.playsInline = true;
-      audio.volume = 1;
-      audio.setAttribute("aria-label", `Voix de ${player.name}`);
-      $("#voice-audio").appendChild(audio);
-      voiceAudioElements.set(player.player_key, audio);
-    }
-    audio.srcObject = stream;
-    playRemoteAudio(audio);
-  };
-  peerConnection.onconnectionstatechange = updateVoiceStatus;
-  return peerConnection;
-}
-
-async function startVoiceOffer(player, peerConnection) {
-  const roomCode = voiceRoomCode;
-  await attachLocalAudioTrack(peerConnection);
-  const offer = await peerConnection.createOffer();
-  await peerConnection.setLocalDescription(offer);
-  if (
-    voiceRoomCode !== roomCode ||
-    voicePeers.get(player.player_key) !== peerConnection
-  ) return;
-  const description = peerConnection.localDescription;
-  await sendVoiceSignal(
-    player.player_key,
-    "offer",
-    { type: description.type, sdp: description.sdp },
+function loadLiveKitClient() {
+  return import(
+    "https://cdn.jsdelivr.net/npm/livekit-client@2.26.2/dist/livekit-client.esm.mjs"
   );
+}
+
+async function connectVoiceRoom(generation) {
+  const response = await fetch("/api/voice/token");
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || "Impossible de rejoindre le salon vocal");
+  if (generation !== voiceGeneration) return;
+
+  const { Room, RoomEvent } = await loadLiveKitClient();
+  if (generation !== voiceGeneration) return;
+  const room = new Room();
+  room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+    if (track.kind !== "audio") return;
+    const audio = track.attach();
+    const player = state && state.players.find(
+      current => current.player_key === participant.identity,
+    );
+    audio.autoplay = true;
+    audio.playsInline = true;
+    audio.volume = 1;
+    audio.setAttribute(
+      "aria-label",
+      `Voix de ${player ? player.name : participant.identity}`,
+    );
+    $("#voice-audio").appendChild(audio);
+    voiceAudioElements.set(publication.trackSid, audio);
+    playRemoteAudio(audio);
+  });
+  room.on(RoomEvent.TrackUnsubscribed, (track, publication) => {
+    track.detach().forEach(audio => audio.remove());
+    voiceAudioElements.delete(publication.trackSid);
+  });
+  room.on(RoomEvent.Disconnected, () => {
+    if (generation !== voiceGeneration || voiceRoom !== room) return;
+    voiceConnected = false;
+    voiceMicrophoneEnabled = false;
+    setVoiceStatus("La connexion au salon vocal a été interrompue.", true);
+    $("#voice-retry-btn").hidden = false;
+    updateVoiceStatus();
+  });
+  room.on(RoomEvent.Reconnecting, () => {
+    if (generation !== voiceGeneration || voiceRoom !== room) return;
+    voiceConnected = false;
+    updateVoiceStatus();
+  });
+  const markConnected = () => {
+    if (generation !== voiceGeneration || voiceRoom !== room) return;
+    voiceConnected = true;
+    voiceStatusError = null;
+    $("#voice-retry-btn").hidden = true;
+    updateVoiceStatus();
+  };
+  room.on(RoomEvent.Connected, markConnected);
+  room.on(RoomEvent.Reconnected, markConnected);
+
+  try {
+    await room.connect(data.url, data.token);
+  } catch (error) {
+    await disconnectLiveKitRoom(room);
+    throw error;
+  }
+  if (generation !== voiceGeneration) {
+    await disconnectLiveKitRoom(room);
+    return;
+  }
+  voiceRoom = room;
+  voiceConnected = true;
+  voiceStatusError = null;
+  $("#voice-retry-btn").hidden = true;
+  updateVoiceStatus();
+}
+
+function startVoiceConnection() {
+  const generation = voiceGeneration;
+  const connection = connectVoiceRoom(generation);
+  voiceConnectPromise = connection;
+  connection.then(
+    () => {
+      if (generation === voiceGeneration) updateVoiceStatus();
+    },
+    error => {
+      if (generation !== voiceGeneration) return;
+      setVoiceStatus(error.message, true);
+      $("#voice-retry-btn").hidden = false;
+    },
+  ).finally(() => {
+    if (voiceConnectPromise === connection) voiceConnectPromise = null;
+    if (generation === voiceGeneration) updateVoiceStatus();
+  });
+  updateVoiceStatus();
 }
 
 function syncVoiceConnections(currentState) {
@@ -250,161 +258,39 @@ function syncVoiceConnections(currentState) {
     voiceRoomCode !== currentState.room_code ||
     (voicePlayerId && voicePlayerId !== me.player_key)
   ) {
-    closeVoiceConnections();
+    resetVoiceConnections();
     voiceRoomCode = currentState.room_code;
-  }
-  voiceRoomCode = currentState.room_code;
-  voicePlayerId = me.player_key;
-
-  if (typeof RTCPeerConnection === "undefined") {
-    setVoiceStatus("Ce navigateur ne prend pas en charge WebRTC.", true);
+    voicePlayerId = me.player_key;
+    startVoiceConnection();
     return;
   }
-  try {
-    currentState.players
-      .filter(player => !player.is_me && player.player_key)
-      .forEach(player => {
-        const peerConnection = ensureVoicePeer(player);
-        if (voicePlayerId < player.player_key && !voiceOfferStarted.has(player.player_key)) {
-          voiceOfferStarted.add(player.player_key);
-          startVoiceOffer(player, peerConnection).catch(error => {
-            setVoiceStatus(error.message, true);
-          });
-        }
-      });
-  } catch (error) {
-    setVoiceStatus(error.message, true);
-  }
-  updateVoiceStatus();
-}
-
-async function flushVoiceCandidates(playerId, peerConnection) {
-  const candidates = voicePendingCandidates.get(playerId) || [];
-  voicePendingCandidates.delete(playerId);
-  for (const candidate of candidates) {
-    await peerConnection.addIceCandidate(candidate);
+  if (!voiceRoom && !voiceConnectPromise && !voiceStatusError) {
+    startVoiceConnection();
   }
 }
 
-async function handleVoiceSignal(signal) {
-  const player = state && state.players.find(
-    current => current.player_key === signal.from_player_id,
-  );
-  if (!player) return;
-  const peerConnection = ensureVoicePeer(player);
-
-  if (signal.type === "candidate") {
-    if (!peerConnection.remoteDescription) {
-      const pending = voicePendingCandidates.get(player.player_key) || [];
-      pending.push(signal.data);
-      voicePendingCandidates.set(player.player_key, pending);
-    } else {
-      await peerConnection.addIceCandidate(signal.data);
-    }
-    return;
-  }
-
-  await attachLocalAudioTrack(peerConnection);
-  if (
-    (signal.type === "offer" && peerConnection.remoteDescription?.type === "offer") ||
-    (signal.type === "answer" && peerConnection.remoteDescription?.type === "answer")
-  ) return;
-  await peerConnection.setRemoteDescription(signal.data);
-  await flushVoiceCandidates(player.player_key, peerConnection);
-  if (signal.type === "offer") {
-    const answer = await peerConnection.createAnswer();
-    await peerConnection.setLocalDescription(answer);
-    const description = peerConnection.localDescription;
-    await sendVoiceSignal(
-      player.player_key,
-      "answer",
-      { type: description.type, sdp: description.sdp },
-    );
-  }
-}
-
-async function processVoiceSignals(data) {
-  if (!Array.isArray(data.voice_signals)) return;
-  if (typeof RTCPeerConnection === "undefined") {
-    if (Number.isInteger(data.voice_sequence)) {
-      voiceSignalCursor = Math.max(voiceSignalCursor, data.voice_sequence);
-    }
-    return;
-  }
-  for (const signal of data.voice_signals) {
-    if (signal.sequence <= voiceSignalCursor) continue;
-    await handleVoiceSignal(signal);
-  }
-  if (Number.isInteger(data.voice_sequence)) {
-    voiceSignalCursor = Math.max(voiceSignalCursor, data.voice_sequence);
-  }
-}
-
-async function processVoiceSignalsSafely(data) {
-  try {
-    await processVoiceSignals(data);
-  } catch (error) {
-    setVoiceStatus(error.message, true);
-  }
+function retryVoiceConnection() {
+  if (!state || !state.started) return;
+  resetVoiceConnections();
+  syncVoiceConnections(state);
 }
 
 async function toggleVoice() {
-  if (voiceToggleInProgress) return;
-  const generation = voiceGeneration;
+  if (voiceToggleInProgress || !voiceRoom || !voiceConnected) return;
   voiceStatusError = null;
   voiceToggleInProgress = true;
   updateVoiceStatus();
   try {
-    if (voiceLocalStream) {
-      const stream = voiceLocalStream;
-      try {
-        await Promise.all(
-          [...voicePeers.values()].map(peerConnection =>
-            replaceLocalAudioTrack(peerConnection, null)
-          ),
-        );
-      } finally {
-        stream.getTracks().forEach(track => track.stop());
-        voiceLocalStream = null;
-      }
-    } else {
-      if (!window.isSecureContext) {
-        throw new Error("Le micro nécessite une connexion HTTPS sécurisée.");
-      }
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error("Ce navigateur ne permet pas l’accès au micro.");
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: false,
-      });
-      if (generation !== voiceGeneration) {
-        stream.getTracks().forEach(track => track.stop());
-        return;
-      }
-      if (!stream.getAudioTracks().length) {
-        stream.getTracks().forEach(track => track.stop());
-        throw new Error("Aucun microphone audio n’a été détecté.");
-      }
-      voiceLocalStream = stream;
-      try {
-        await Promise.all(
-          [...voicePeers.values()].map(attachLocalAudioTrack)
-        );
-        if (generation !== voiceGeneration) return;
-      } catch (error) {
-        stream.getTracks().forEach(track => track.stop());
-        voiceLocalStream = null;
-        throw error;
-      }
-      for (const audio of voiceAudioElements.values()) {
-        playRemoteAudio(audio);
-      }
+    if (!window.isSecureContext && !voiceMicrophoneEnabled) {
+      throw new Error("Le micro nécessite une connexion HTTPS sécurisée.");
     }
+    const shouldEnable = !voiceMicrophoneEnabled;
+    await voiceRoom.localParticipant.setMicrophoneEnabled(shouldEnable);
+    voiceMicrophoneEnabled = shouldEnable;
+    voiceStatusError = null;
+    for (const audio of voiceAudioElements.values()) playRemoteAudio(audio);
   } catch (error) {
-    if (generation === voiceGeneration) {
-      setVoiceStatus(error.message, true);
-    }
+    setVoiceStatus(error.message, true);
   } finally {
     voiceToggleInProgress = false;
     updateVoiceStatus();
@@ -452,7 +338,6 @@ async function restoreRoom() {
   } else if (response.ok) {
     state = await response.json();
     syncVoiceConnections(state);
-    await processVoiceSignalsSafely(state);
   } else {
     throw new Error("Impossible de restaurer la partie");
   }
@@ -513,9 +398,7 @@ async function refreshState() {
   if (!state || refreshInProgress) return;
   refreshInProgress = true;
   try {
-    const response = await fetch(
-      `/api/state?after_move=${lastMoveSequence}&after_voice=${voiceSignalCursor}`,
-    );
+    const response = await fetch(`/api/state?after_move=${lastMoveSequence}`);
     if (response.status === 204) {
       state = null;
       lastNotifiedTurnKey = null;
@@ -525,6 +408,10 @@ async function refreshState() {
     }
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Erreur de connexion");
+    if (data.room_closed) {
+      returnToLobbyAfterRoomExit(data);
+      return;
+    }
     await receiveState(data);
   } catch (error) {
     showError(error);
@@ -547,7 +434,6 @@ async function receiveState(data) {
     notifyTurnIfNeeded(state);
   }
   syncVoiceConnections(state);
-  await processVoiceSignalsSafely(data);
   if (state.last_round && state.last_round.number > lastAnimatedRound) {
     showRoundCelebration(
       state.last_round,
@@ -631,6 +517,38 @@ function showRoundCelebration(round, matchFinished, minimumPointsToActivate) {
   }, 2900);
 }
 
+function showRoomExitNotification(endedBy, selfLeft = false) {
+  const celebration = $("#round-celebration");
+  const card = document.createElement("div");
+  card.className = "round-celebration-card";
+  card.textContent = selfLeft
+    ? "Tu as quitté la partie. Les autres joueurs sont avertis."
+    : `${endedBy} a quitté la partie. Retour au menu principal.`;
+  celebration.replaceChildren(card);
+  celebration.hidden = false;
+  if (celebrationTimeout !== null) {
+    window.clearTimeout(celebrationTimeout);
+  }
+  celebrationTimeout = window.setTimeout(() => {
+    celebration.hidden = true;
+    celebration.replaceChildren();
+    celebrationTimeout = null;
+  }, 2900);
+}
+
+function returnToLobbyAfterRoomExit(data, selfLeft = false) {
+  resetVoiceConnections();
+  state = null;
+  pendingTile = null;
+  remoteMoveQueue = [];
+  animatingRemoteMove = false;
+  lobbyMode = "home";
+  lastNotifiedTurnKey = null;
+  $("#status").textContent = "";
+  render();
+  showRoomExitNotification(data.ended_by, selfLeft);
+}
+
 async function respondToReplay(action) {
   try {
     const data = await postJson("/api/replay", { action });
@@ -658,8 +576,18 @@ function playNextRemoteMove() {
 }
 
 async function leaveRoom() {
+  if (
+    state &&
+    state.started &&
+    !state.finished &&
+    !window.confirm("Quitter maintenant ? Tous les joueurs retourneront au menu.")
+  ) return;
   try {
-    await postJson("/api/leave", {});
+    const data = await postJson("/api/leave", {});
+    if (data.room_closed) {
+      returnToLobbyAfterRoomExit(data, true);
+      return;
+    }
     resetVoiceConnections();
     state = null;
     lobbyMode = "home";
@@ -893,7 +821,7 @@ function render() {
   $("#leave-room-btn").textContent = state.started
     ? "Quitter la partie"
     : "Annuler et revenir au menu";
-  $("#leave-room-btn").disabled = state.started && !state.finished;
+  $("#leave-room-btn").disabled = false;
   $("#waiting-players").replaceChildren();
   state.players.forEach(player => {
     const item = document.createElement("div");
@@ -1186,6 +1114,7 @@ $("#place-left-btn").onclick = () => placePendingTile("left");
 $("#place-right-btn").onclick = () => placePendingTile("right");
 $("#voice-toggle-btn").onclick = toggleVoice;
 $("#voice-listen-btn").onclick = enableVoicePlayback;
+$("#voice-retry-btn").onclick = retryVoiceConnection;
 
 async function restoreSession() {
   const response = await fetch("/api/auth");

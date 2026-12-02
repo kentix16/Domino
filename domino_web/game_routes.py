@@ -1,6 +1,8 @@
 import json
+from datetime import timedelta
 
-from flask import Blueprint, jsonify, request, session
+from flask import Blueprint, current_app, jsonify, request, session
+from livekit import api
 
 from game.engine import DominoGame
 from game.models import Player, Tile
@@ -13,7 +15,9 @@ from .game_state import (
     ROOMS,
     SCORE_TARGET,
     Room,
+    acknowledge_room_closure,
     clear_room_session,
+    close_active_room,
     finish_round,
     new_room_code,
     record_move,
@@ -81,6 +85,12 @@ def _active_game():
         return None, None, (jsonify({"error": "Aucune partie associée à cette session"}), 400)
     if room.game is None:
         return None, None, (jsonify({"error": "En attente des trois joueurs"}), 409)
+    if room.closed_by_name is not None:
+        return (
+            None,
+            None,
+            (jsonify({"error": "Un joueur a quitté la partie"}), 410),
+        )
     if room.game.finished:
         return None, None, (jsonify({"error": "Cette partie est terminée"}), 409)
     return room, player_id, None
@@ -181,9 +191,21 @@ def api_join():
 @game_bp.post("/leave")
 def api_leave():
     with LOCK:
-        room, _ = session_room()
+        room, player_id = session_room()
         if room is not None and room.game is not None and not room.game.finished:
-            return jsonify({"error": "Termine la partie avant de revenir au menu"}), 409
+            leaver_name = close_active_room(room, player_id)
+            acknowledge_room_closure(room, player_id)
+            clear_room_session()
+            return jsonify(
+                {"ok": True, "room_closed": True, "ended_by": leaver_name}
+            )
+        if room is not None and room.closed_by_name is not None:
+            leaver_name = room.closed_by_name
+            acknowledge_room_closure(room, player_id)
+            clear_room_session()
+            return jsonify(
+                {"ok": True, "room_closed": True, "ended_by": leaver_name}
+            )
         clear_room_session()
     return jsonify({"ok": True})
 
@@ -196,6 +218,11 @@ def api_state():
         room, player_id = session_room()
         if room is None:
             return "", 204
+        if room.closed_by_name is not None:
+            ended_by = room.closed_by_name
+            acknowledge_room_closure(room, player_id)
+            clear_room_session()
+            return jsonify({"room_closed": True, "ended_by": ended_by})
         _record_match_history(room)
         raw_after_move = request.args.get("after_move")
         try:
@@ -204,40 +231,15 @@ def api_state():
                 if raw_after_move is None
                 else max(0, int(raw_after_move))
             )
-            after_voice = max(0, int(request.args.get("after_voice", "0")))
         except ValueError:
-            return jsonify({"error": "Position de synchronisation invalide"}), 400
-        return jsonify(room_state(room, player_id, after_move, after_voice))
+            return jsonify({"error": "Numéro de coup invalide"}), 400
+        return jsonify(room_state(room, player_id, after_move))
 
 
-@game_bp.post("/voice/signal")
-def api_voice_signal():
+@game_bp.get("/voice/token")
+def api_voice_token():
     if not session.get("user_id"):
         return jsonify({"error": "Connecte-toi pour utiliser le chat vocal"}), 401
-
-    payload = _json_data()
-    target_id = payload.get("to_player_id")
-    signal_type = payload.get("type")
-    signal_data = payload.get("data")
-    if (
-        not isinstance(target_id, str)
-        or signal_type not in ("offer", "answer", "candidate")
-        or not isinstance(signal_data, dict)
-    ):
-        return jsonify({"error": "Signal vocal invalide"}), 400
-
-    if signal_type in ("offer", "answer"):
-        if (
-            signal_data.get("type") != signal_type
-            or not isinstance(signal_data.get("sdp"), str)
-            or not signal_data["sdp"]
-        ):
-            return jsonify({"error": "Description WebRTC invalide"}), 400
-    elif not isinstance(signal_data.get("candidate"), str):
-        return jsonify({"error": "Candidat ICE invalide"}), 400
-
-    if len(json.dumps(signal_data, ensure_ascii=False)) > 65536:
-        return jsonify({"error": "Signal vocal trop volumineux"}), 413
 
     with LOCK:
         room, player_id = session_room()
@@ -245,24 +247,33 @@ def api_voice_signal():
             return jsonify({"error": "Aucune partie associée à cette session"}), 400
         if room.game is None:
             return jsonify({"error": "La partie n’a pas encore commencé"}), 409
-        if target_id == player_id or not any(
-            player.id == target_id for player in room.players
+        if room.closed_by_name is not None:
+            return jsonify({"error": "Un joueur a quitté la partie"}), 410
+        livekit_url = current_app.config.get("LIVEKIT_URL")
+        api_key = current_app.config.get("LIVEKIT_API_KEY")
+        api_secret = current_app.config.get("LIVEKIT_API_SECRET")
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (livekit_url, api_key, api_secret)
         ):
-            return jsonify({"error": "Destinataire vocal invalide"}), 400
+            return jsonify({"error": "Le service vocal n’est pas configuré"}), 503
 
-        room.voice_signal_sequence += 1
-        room.voice_signals.append(
-            {
-                "sequence": room.voice_signal_sequence,
-                "from_player_id": player_id,
-                "to_player_id": target_id,
-                "type": signal_type,
-                "data": signal_data,
-            }
+        token = (
+            api.AccessToken(api_key, api_secret)
+            .with_identity(player_id)
+            .with_ttl(timedelta(hours=2))
+            .with_grants(
+                api.VideoGrants(
+                    room_join=True,
+                    room=f"domino-{room.code}",
+                    can_publish=True,
+                    can_subscribe=True,
+                    can_publish_sources=["microphone"],
+                )
+            )
+            .to_jwt()
         )
-        if len(room.voice_signals) > 100:
-            del room.voice_signals[:-100]
-        return jsonify({"ok": True, "sequence": room.voice_signal_sequence})
+        return jsonify({"url": livekit_url, "token": token})
 
 
 @game_bp.post("/play")

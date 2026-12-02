@@ -19,6 +19,9 @@ def create_app(test_config: dict | None = None) -> Flask:
     app.config.from_mapping(
         DATABASE=os.path.join(instance_path, "domino.sqlite3"),
         SECRET_KEY=os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32),
+        LIVEKIT_URL=os.environ.get("LIVEKIT_URL"),
+        LIVEKIT_API_KEY=os.environ.get("LIVEKIT_API_KEY"),
+        LIVEKIT_API_SECRET=os.environ.get("LIVEKIT_API_SECRET"),
     )
     if test_config:
         app.config.update(test_config)
