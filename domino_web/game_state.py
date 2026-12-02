@@ -39,6 +39,8 @@ class Room:
     move_events: list[dict] = field(default_factory=list)
     replay_offered: bool = False
     replay_accepted: set[str] = field(default_factory=set)
+    voice_signal_sequence: int = 0
+    voice_signals: list[dict] = field(default_factory=list)
 
 
 def session_room() -> tuple[Optional[Room], Optional[str]]:
@@ -80,7 +82,26 @@ def room_state(
     room: Room,
     player_id: str,
     after_move: Optional[int] = None,
+    after_voice: Optional[int] = None,
 ) -> dict:
+    voice_state = (
+        {
+            "voice_sequence": room.voice_signal_sequence,
+            "voice_signals": [
+                {
+                    "sequence": signal["sequence"],
+                    "from_player_id": signal["from_player_id"],
+                    "type": signal["type"],
+                    "data": signal["data"],
+                }
+                for signal in room.voice_signals
+                if signal["to_player_id"] == player_id
+                and signal["sequence"] > after_voice
+            ],
+        }
+        if after_voice is not None
+        else {}
+    )
     if room.game is None:
         return {
             "room_code": room.code,
@@ -97,6 +118,7 @@ def room_state(
             "move_sequence": room.move_sequence,
             "players": [
                 {
+                    "player_key": player.id,
                     "name": player.name,
                     "is_me": player.id == player_id,
                     "score": room.scores.get(player.id, 0),
@@ -105,6 +127,7 @@ def room_state(
                 }
                 for player in room.players
             ],
+            **voice_state,
         }
 
     player = next(player for player in room.players if player.id == player_id)
@@ -153,6 +176,7 @@ def room_state(
         ),
         "players": [
             {
+                "player_key": current.id,
                 "name": current.name,
                 "count": len(current.hand),
                 "score": room.scores.get(current.id, 0),
@@ -168,6 +192,7 @@ def room_state(
         "winner": match_winner.name if match_winner else None,
         "left_end": game.left_end,
         "right_end": game.right_end,
+        **voice_state,
     }
 
 

@@ -13,6 +13,18 @@ let celebrationTimeout = null;
 let turnNotificationTimeout = null;
 let lastNotifiedTurnKey = null;
 let historyEntries = [];
+let voiceRoomCode = null;
+let voicePlayerId = null;
+let voiceSignalCursor = 0;
+let voiceGeneration = 0;
+let voiceLocalStream = null;
+let voiceToggleInProgress = false;
+let voiceStatusError = null;
+let voicePeers = new Map();
+let voiceOfferStarted = new Set();
+let voicePendingCandidates = new Map();
+let voiceRemoteStreams = new Map();
+let voiceAudioElements = new Map();
 
 /* ---------- Constantes de layout ---------- */
 const TILE_LONG  = 112;
@@ -42,6 +54,332 @@ async function postJson(url, body) {
 
 function showError(error) {
   $("#status").textContent = error.message;
+}
+
+function setVoiceStatus(message, isError = false) {
+  voiceStatusError = isError ? message : null;
+  const status = $("#voice-status");
+  status.textContent = message;
+  status.classList.toggle("voice-error", isError);
+}
+
+function updateVoiceStatus() {
+  const enabled = Boolean(
+    voiceLocalStream &&
+    voiceLocalStream.getAudioTracks().some(track => track.readyState === "live")
+  );
+  const button = $("#voice-toggle-btn");
+  button.textContent = enabled ? "Couper mon micro" : "Activer mon micro";
+  button.setAttribute("aria-pressed", String(enabled));
+  button.disabled =
+    voiceToggleInProgress || typeof RTCPeerConnection === "undefined";
+
+  const connections = [...voicePeers.values()].map(peer => peer.connectionState);
+  const connectedCount = connections.filter(status => status === "connected").length;
+  const failed = connections.includes("failed");
+  const suffix = failed
+    ? " — Connexion audio impossible avec un joueur."
+    : connections.length && connectedCount < connections.length
+    ? " — Connexion aux autres joueurs en cours…"
+    : connections.length
+    ? " — Connecté aux autres joueurs."
+    : "";
+  const message = voiceStatusError
+    ? `${voiceStatusError}${suffix}`
+    : `${enabled ? "Micro activé" : "Micro désactivé"}${suffix}`;
+  const status = $("#voice-status");
+  status.textContent = message;
+  status.classList.toggle("voice-error", Boolean(voiceStatusError));
+}
+
+function closeVoiceConnections() {
+  voiceGeneration += 1;
+  voicePeers.forEach(peer => peer.close());
+  voicePeers.clear();
+  voiceOfferStarted.clear();
+  voicePendingCandidates.clear();
+  voiceRemoteStreams.clear();
+  voiceAudioElements.clear();
+  $("#voice-audio").replaceChildren();
+  if (voiceLocalStream) {
+    voiceLocalStream.getTracks().forEach(track => track.stop());
+    voiceLocalStream = null;
+  }
+  voiceSignalCursor = 0;
+  voiceStatusError = null;
+  updateVoiceStatus();
+}
+
+function resetVoiceConnections() {
+  closeVoiceConnections();
+  voiceRoomCode = null;
+  voicePlayerId = null;
+}
+
+function audioSender(peerConnection) {
+  const transceiver = peerConnection
+    .getTransceivers()
+    .find(item => item.receiver.track.kind === "audio");
+  return transceiver ? transceiver.sender : null;
+}
+
+async function replaceLocalAudioTrack(peerConnection, track) {
+  const sender = audioSender(peerConnection);
+  if (!sender) throw new Error("Piste audio WebRTC introuvable");
+  await sender.replaceTrack(track);
+}
+
+async function attachLocalAudioTrack(peerConnection) {
+  const track = voiceLocalStream
+    ? voiceLocalStream.getAudioTracks()[0] || null
+    : null;
+  await replaceLocalAudioTrack(peerConnection, track);
+}
+
+async function sendVoiceSignal(toPlayerId, type, data) {
+  await postJson("/api/voice/signal", {
+    to_player_id: toPlayerId,
+    type,
+    data,
+  });
+}
+
+function ensureVoicePeer(player) {
+  const existing = voicePeers.get(player.player_key);
+  if (existing) return existing;
+
+  const peerConnection = new RTCPeerConnection({
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+  });
+  peerConnection.addTransceiver("audio", { direction: "sendrecv" });
+  voicePeers.set(player.player_key, peerConnection);
+  const peerRoomCode = voiceRoomCode;
+
+  peerConnection.onicecandidate = event => {
+    if (
+      !event.candidate ||
+      voiceRoomCode !== peerRoomCode ||
+      voicePeers.get(player.player_key) !== peerConnection
+    ) return;
+    sendVoiceSignal(
+      player.player_key,
+      "candidate",
+      event.candidate.toJSON(),
+    ).catch(error => setVoiceStatus(error.message, true));
+  };
+  peerConnection.ontrack = event => {
+    const stream = event.streams[0] || new MediaStream([event.track]);
+    voiceRemoteStreams.set(player.player_key, stream);
+    let audio = voiceAudioElements.get(player.player_key);
+    if (!audio) {
+      audio = document.createElement("audio");
+      audio.autoplay = true;
+      audio.playsInline = true;
+      audio.setAttribute("aria-label", `Voix de ${player.name}`);
+      $("#voice-audio").appendChild(audio);
+      voiceAudioElements.set(player.player_key, audio);
+    }
+    audio.srcObject = stream;
+    audio.play().catch(() => {
+      setVoiceStatus("Clique sur « Activer mon micro » pour autoriser la lecture audio.");
+    });
+  };
+  peerConnection.onconnectionstatechange = updateVoiceStatus;
+  return peerConnection;
+}
+
+async function startVoiceOffer(player, peerConnection) {
+  const roomCode = voiceRoomCode;
+  await attachLocalAudioTrack(peerConnection);
+  const offer = await peerConnection.createOffer();
+  await peerConnection.setLocalDescription(offer);
+  if (
+    voiceRoomCode !== roomCode ||
+    voicePeers.get(player.player_key) !== peerConnection
+  ) return;
+  const description = peerConnection.localDescription;
+  await sendVoiceSignal(
+    player.player_key,
+    "offer",
+    { type: description.type, sdp: description.sdp },
+  );
+}
+
+function syncVoiceConnections(currentState) {
+  if (!currentState || !currentState.started) {
+    if (voiceRoomCode && (!currentState || currentState.room_code !== voiceRoomCode)) {
+      resetVoiceConnections();
+    }
+    return;
+  }
+
+  const me = currentState.players.find(player => player.is_me);
+  if (!me || !me.player_key) return;
+  if (
+    voiceRoomCode !== currentState.room_code ||
+    (voicePlayerId && voicePlayerId !== me.player_key)
+  ) {
+    closeVoiceConnections();
+    voiceRoomCode = currentState.room_code;
+  }
+  voiceRoomCode = currentState.room_code;
+  voicePlayerId = me.player_key;
+
+  if (typeof RTCPeerConnection === "undefined") {
+    setVoiceStatus("Ce navigateur ne prend pas en charge WebRTC.", true);
+    return;
+  }
+  try {
+    currentState.players
+      .filter(player => !player.is_me && player.player_key)
+      .forEach(player => {
+        const peerConnection = ensureVoicePeer(player);
+        if (voicePlayerId < player.player_key && !voiceOfferStarted.has(player.player_key)) {
+          voiceOfferStarted.add(player.player_key);
+          startVoiceOffer(player, peerConnection).catch(error => {
+            setVoiceStatus(error.message, true);
+          });
+        }
+      });
+  } catch (error) {
+    setVoiceStatus(error.message, true);
+  }
+  updateVoiceStatus();
+}
+
+async function flushVoiceCandidates(playerId, peerConnection) {
+  const candidates = voicePendingCandidates.get(playerId) || [];
+  voicePendingCandidates.delete(playerId);
+  for (const candidate of candidates) {
+    await peerConnection.addIceCandidate(candidate);
+  }
+}
+
+async function handleVoiceSignal(signal) {
+  const player = state && state.players.find(
+    current => current.player_key === signal.from_player_id,
+  );
+  if (!player) return;
+  const peerConnection = ensureVoicePeer(player);
+
+  if (signal.type === "candidate") {
+    if (!peerConnection.remoteDescription) {
+      const pending = voicePendingCandidates.get(player.player_key) || [];
+      pending.push(signal.data);
+      voicePendingCandidates.set(player.player_key, pending);
+    } else {
+      await peerConnection.addIceCandidate(signal.data);
+    }
+    return;
+  }
+
+  await attachLocalAudioTrack(peerConnection);
+  if (
+    (signal.type === "offer" && peerConnection.remoteDescription?.type === "offer") ||
+    (signal.type === "answer" && peerConnection.remoteDescription?.type === "answer")
+  ) return;
+  await peerConnection.setRemoteDescription(signal.data);
+  await flushVoiceCandidates(player.player_key, peerConnection);
+  if (signal.type === "offer") {
+    const answer = await peerConnection.createAnswer();
+    await peerConnection.setLocalDescription(answer);
+    const description = peerConnection.localDescription;
+    await sendVoiceSignal(
+      player.player_key,
+      "answer",
+      { type: description.type, sdp: description.sdp },
+    );
+  }
+}
+
+async function processVoiceSignals(data) {
+  if (!Array.isArray(data.voice_signals)) return;
+  if (typeof RTCPeerConnection === "undefined") {
+    if (Number.isInteger(data.voice_sequence)) {
+      voiceSignalCursor = Math.max(voiceSignalCursor, data.voice_sequence);
+    }
+    return;
+  }
+  for (const signal of data.voice_signals) {
+    if (signal.sequence <= voiceSignalCursor) continue;
+    await handleVoiceSignal(signal);
+  }
+  if (Number.isInteger(data.voice_sequence)) {
+    voiceSignalCursor = Math.max(voiceSignalCursor, data.voice_sequence);
+  }
+}
+
+async function processVoiceSignalsSafely(data) {
+  try {
+    await processVoiceSignals(data);
+  } catch (error) {
+    setVoiceStatus(error.message, true);
+  }
+}
+
+async function toggleVoice() {
+  if (voiceToggleInProgress) return;
+  const generation = voiceGeneration;
+  voiceStatusError = null;
+  voiceToggleInProgress = true;
+  updateVoiceStatus();
+  try {
+    if (voiceLocalStream) {
+      const stream = voiceLocalStream;
+      try {
+        await Promise.all(
+          [...voicePeers.values()].map(peerConnection =>
+            replaceLocalAudioTrack(peerConnection, null)
+          ),
+        );
+      } finally {
+        stream.getTracks().forEach(track => track.stop());
+        voiceLocalStream = null;
+      }
+    } else {
+      if (!window.isSecureContext) {
+        throw new Error("Le micro nécessite une connexion HTTPS sécurisée.");
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error("Ce navigateur ne permet pas l’accès au micro.");
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: false,
+      });
+      if (generation !== voiceGeneration) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      if (!stream.getAudioTracks().length) {
+        stream.getTracks().forEach(track => track.stop());
+        throw new Error("Aucun microphone audio n’a été détecté.");
+      }
+      voiceLocalStream = stream;
+      try {
+        await Promise.all(
+          [...voicePeers.values()].map(attachLocalAudioTrack)
+        );
+        if (generation !== voiceGeneration) return;
+      } catch (error) {
+        stream.getTracks().forEach(track => track.stop());
+        voiceLocalStream = null;
+        throw error;
+      }
+      for (const audio of voiceAudioElements.values()) {
+        audio.play().catch(() => {
+          setVoiceStatus("Le navigateur bloque la lecture audio reçue.", true);
+        });
+      }
+    }
+  } catch (error) {
+    if (generation === voiceGeneration) {
+      setVoiceStatus(error.message, true);
+    }
+  } finally {
+    voiceToggleInProgress = false;
+    updateVoiceStatus();
+  }
 }
 
 function setAuthMode(mode) {
@@ -81,8 +419,11 @@ async function restoreRoom() {
   const response = await fetch("/api/state");
   if (response.status === 204) {
     state = null;
+    resetVoiceConnections();
   } else if (response.ok) {
     state = await response.json();
+    syncVoiceConnections(state);
+    await processVoiceSignalsSafely(state);
   } else {
     throw new Error("Impossible de restaurer la partie");
   }
@@ -143,16 +484,19 @@ async function refreshState() {
   if (!state || refreshInProgress) return;
   refreshInProgress = true;
   try {
-    const response = await fetch(`/api/state?after_move=${lastMoveSequence}`);
+    const response = await fetch(
+      `/api/state?after_move=${lastMoveSequence}&after_voice=${voiceSignalCursor}`,
+    );
     if (response.status === 204) {
       state = null;
       lastNotifiedTurnKey = null;
+      resetVoiceConnections();
       render();
       return;
     }
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Erreur de connexion");
-    receiveState(data);
+    await receiveState(data);
   } catch (error) {
     showError(error);
   } finally {
@@ -160,7 +504,7 @@ async function refreshState() {
   }
 }
 
-function receiveState(data) {
+async function receiveState(data) {
   const unseenMoves = (data.moves || []).filter(
     move => move.sequence > lastMoveSequence
   );
@@ -173,6 +517,8 @@ function receiveState(data) {
     state = data;
     notifyTurnIfNeeded(state);
   }
+  syncVoiceConnections(state);
+  await processVoiceSignalsSafely(data);
   if (state.last_round && state.last_round.number > lastAnimatedRound) {
     showRoundCelebration(
       state.last_round,
@@ -259,7 +605,7 @@ function showRoundCelebration(round, matchFinished, minimumPointsToActivate) {
 async function respondToReplay(action) {
   try {
     const data = await postJson("/api/replay", { action });
-    receiveState(data);
+    await receiveState(data);
   } catch (error) {
     showError(error);
     await refreshState();
@@ -285,6 +631,7 @@ function playNextRemoteMove() {
 async function leaveRoom() {
   try {
     await postJson("/api/leave", {});
+    resetVoiceConnections();
     state = null;
     lobbyMode = "home";
     lastNotifiedTurnKey = null;
@@ -298,6 +645,7 @@ async function leaveRoom() {
 async function logout() {
   try {
     await postJson("/api/logout", {});
+    resetVoiceConnections();
     state = null;
     username = null;
     lastNotifiedTurnKey = null;
@@ -363,7 +711,7 @@ async function play(a, b, side) {
       a, b, side, after_move: lastMoveSequence,
     });
     pendingTile = null;
-    receiveState(data);
+    await receiveState(data);
   } catch (error) {
     showError(error);
     await refreshState();
@@ -373,7 +721,7 @@ async function play(a, b, side) {
 async function pass() {
   try {
     const data = await postJson("/api/pass", { after_move: lastMoveSequence });
-    receiveState(data);
+    await receiveState(data);
   } catch (error) {
     showError(error);
     await refreshState();
@@ -498,6 +846,7 @@ function render() {
   $("#history-panel").hidden = lobbyMode !== "history";
   $("#room-info").hidden = !authenticated || !state;
   $("#game-panel").hidden = !authenticated || !state || !state.started;
+  $("#voice-controls").hidden = !state || !state.started;
 
   if (!authenticated) {
     $("#status").textContent = "Connecte-toi ou crée un compte";
@@ -806,6 +1155,7 @@ $("#replay-accept-btn").onclick = () => respondToReplay("accept");
 $("#replay-decline-btn").onclick = () => respondToReplay("decline");
 $("#place-left-btn").onclick = () => placePendingTile("left");
 $("#place-right-btn").onclick = () => placePendingTile("right");
+$("#voice-toggle-btn").onclick = toggleVoice;
 
 async function restoreSession() {
   const response = await fetch("/api/auth");

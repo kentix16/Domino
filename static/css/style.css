@@ -112,6 +112,24 @@ h1 { margin: 0; letter-spacing: 2px; }
   text-align: center;
   font-weight: 700;
 }
+.voice-panel {
+  margin: 16px auto;
+  padding: 14px;
+  max-width: 560px;
+  border-radius: 12px;
+  background: rgba(0,0,0,.24);
+  text-align: center;
+}
+.voice-panel h2 { margin: 0 0 8px; }
+.voice-panel p { margin: 8px 0; }
+#voice-status.voice-error { color: #ffd1d1; }
+.voice-audio audio {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
 #scoreboard {
   display: flex;
   flex-wrap: wrap;

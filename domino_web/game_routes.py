@@ -204,9 +204,65 @@ def api_state():
                 if raw_after_move is None
                 else max(0, int(raw_after_move))
             )
+            after_voice = max(0, int(request.args.get("after_voice", "0")))
         except ValueError:
-            return jsonify({"error": "Numéro de coup invalide"}), 400
-        return jsonify(room_state(room, player_id, after_move))
+            return jsonify({"error": "Position de synchronisation invalide"}), 400
+        return jsonify(room_state(room, player_id, after_move, after_voice))
+
+
+@game_bp.post("/voice/signal")
+def api_voice_signal():
+    if not session.get("user_id"):
+        return jsonify({"error": "Connecte-toi pour utiliser le chat vocal"}), 401
+
+    payload = _json_data()
+    target_id = payload.get("to_player_id")
+    signal_type = payload.get("type")
+    signal_data = payload.get("data")
+    if (
+        not isinstance(target_id, str)
+        or signal_type not in ("offer", "answer", "candidate")
+        or not isinstance(signal_data, dict)
+    ):
+        return jsonify({"error": "Signal vocal invalide"}), 400
+
+    if signal_type in ("offer", "answer"):
+        if (
+            signal_data.get("type") != signal_type
+            or not isinstance(signal_data.get("sdp"), str)
+            or not signal_data["sdp"]
+        ):
+            return jsonify({"error": "Description WebRTC invalide"}), 400
+    elif not isinstance(signal_data.get("candidate"), str):
+        return jsonify({"error": "Candidat ICE invalide"}), 400
+
+    if len(json.dumps(signal_data, ensure_ascii=False)) > 65536:
+        return jsonify({"error": "Signal vocal trop volumineux"}), 413
+
+    with LOCK:
+        room, player_id = session_room()
+        if room is None:
+            return jsonify({"error": "Aucune partie associée à cette session"}), 400
+        if room.game is None:
+            return jsonify({"error": "La partie n’a pas encore commencé"}), 409
+        if target_id == player_id or not any(
+            player.id == target_id for player in room.players
+        ):
+            return jsonify({"error": "Destinataire vocal invalide"}), 400
+
+        room.voice_signal_sequence += 1
+        room.voice_signals.append(
+            {
+                "sequence": room.voice_signal_sequence,
+                "from_player_id": player_id,
+                "to_player_id": target_id,
+                "type": signal_type,
+                "data": signal_data,
+            }
+        )
+        if len(room.voice_signals) > 100:
+            del room.voice_signals[:-100]
+        return jsonify({"ok": True, "sequence": room.voice_signal_sequence})
 
 
 @game_bp.post("/play")

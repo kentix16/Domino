@@ -68,6 +68,73 @@ class MultiplayerTests(unittest.TestCase):
             room.starter_index = 0
         return waiting["room_code"]
 
+    def test_voice_signals_are_delivered_only_to_the_intended_player(self):
+        self.create_started_game()
+        host_state = self.host.get("/api/state").get_json()
+        bob_id = next(
+            player["player_key"]
+            for player in host_state["players"]
+            if player["name"] == "Bob"
+        )
+        host_id = next(
+            player["player_key"]
+            for player in host_state["players"]
+            if player["is_me"]
+        )
+        offer = {"type": "offer", "sdp": "v=0\r\n"}
+
+        sent = self.host.post(
+            "/api/voice/signal",
+            json={"to_player_id": bob_id, "type": "offer", "data": offer},
+        )
+
+        self.assertEqual(sent.status_code, 200, sent.get_json())
+        bob_state = self.player_two.get(
+            "/api/state?after_voice=0"
+        ).get_json()
+        bob_state_after_signal = self.player_two.get(
+            "/api/state?after_voice=1"
+        ).get_json()
+        charlie_state = self.player_three.get(
+            "/api/state?after_voice=0"
+        ).get_json()
+        self.assertEqual(
+            bob_state["voice_signals"],
+            [
+                {
+                    "sequence": 1,
+                    "from_player_id": host_id,
+                    "type": "offer",
+                    "data": offer,
+                }
+            ],
+        )
+        self.assertEqual(bob_state_after_signal["voice_signals"], [])
+        self.assertEqual(charlie_state["voice_signals"], [])
+
+    def test_voice_signals_reject_invalid_targets_and_payloads(self):
+        self.create_started_game()
+
+        invalid_target = self.host.post(
+            "/api/voice/signal",
+            json={
+                "to_player_id": "not-in-the-room",
+                "type": "candidate",
+                "data": {"candidate": "candidate:1"},
+            },
+        )
+        invalid_offer = self.host.post(
+            "/api/voice/signal",
+            json={
+                "to_player_id": ROOMS[next(iter(ROOMS))].players[1].id,
+                "type": "offer",
+                "data": {"type": "answer", "sdp": "v=0\r\n"},
+            },
+        )
+
+        self.assertEqual(invalid_target.status_code, 400)
+        self.assertEqual(invalid_offer.status_code, 400)
+
     def test_account_creation_hashes_password_and_login_checks_it(self):
         self.register(self.host, "Alice")
 
